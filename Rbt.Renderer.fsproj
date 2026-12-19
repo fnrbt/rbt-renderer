@@ -18,6 +18,8 @@
     <PackageReference Include="Rbt.Image" Version="$(RbtImagePackageVersion)" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="PixelRaster.fs" />
+    <Compile Include="Virgl.fs" />
     <Compile Include="Types.fs" />
     <Compile Include="ImageReduction.fs" />
     <Compile Include="Pcf.fs" />

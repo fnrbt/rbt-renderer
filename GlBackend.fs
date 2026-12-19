@@ -118,7 +118,13 @@ void main() {
 
     let rectVerts (x: float) (y: float) (w: float) (h: float) : float32[] =
         let x0, y0, x1, y1 = float32 x, float32 y, float32 (x+w), float32 (y+h)
-        [| x0;y0; x1;y0; x1;y1; x0;y0; x1;y1; x0;y1 |]
+        let vertices = Array.zeroCreate<float32> 12
+        let mutable at = 0
+        Virgl.rectangle x0 y0 x1 y1 (fun px py ->
+            vertices.[at] <- px
+            vertices.[at + 1] <- py
+            at <- at + 2)
+        vertices
 
     let circleVerts (cx: float) (cy: float) (r: float) (n: int) : float32[] =
         let arr = Array.zeroCreate<float32> ((n + 2) * 2)

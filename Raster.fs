@@ -414,21 +414,8 @@ module Raster =
     let bresenham (fb: Framebuffer) (a: Vec2) (b: Vec2) (c: Color) (width: float<px>) =
         let x0 = int (float a.X) in let y0 = int (float a.Y)
         let x1 = int (float b.X) in let y1 = int (float b.Y)
-        let dx = abs (x1 - x0) in let dy = -(abs (y1 - y0))
-        let sx = if x0 < x1 then 1 else -1
-        let sy = if y0 < y1 then 1 else -1
-        let hw = int (float width / 2.0)
-        let rec loop x y err =
-            for oy = -hw to hw do
-                for ox = -hw to hw do
-                    putPixel fb (x + ox) (y + oy) c
-            if x = x1 && y = y1 then ()
-            else
-                let e2 = 2 * err
-                let err, x = if e2 >= dy then err + dy, x + sx else err, x
-                let err, y = if e2 <= dx then err + dx, y + sy else err, y
-                loop x y err
-        loop x0 y0 (dx + dy)
+        let pixel = Pixel.fromColorPremul c
+        PixelRaster.line x0 y0 x1 y1 (int (float width / 2.0)) (fun x y -> putPx fb x y pixel)
 
     let fillRect (fb: Framebuffer) (r: Rect) (c: Color) =
         let x0 = max 0 (int (float r.Pos.X))

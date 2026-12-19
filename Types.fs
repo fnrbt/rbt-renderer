@@ -87,25 +87,7 @@ module Types =
             let p = Color.toPremul c
             pack p.B p.G p.R p.A
         let zero : uint32 = 0u
-        /// Premultiplied alpha blend: out = src + dst * (1 - srcA/255)
-        /// Uses SIMD-in-register: processes B+R and G+A as two 16-bit channel pairs.
-        let inline blend (src: uint32) (dst: uint32) : uint32 =
-            let sa = src >>> 24
-            if sa = 255u then src
-            elif sa = 0u then dst
-            else
-                let inv = 255u - sa
-                let src_rb = src &&& 0x00FF00FFu
-                let dst_rb = dst &&& 0x00FF00FFu
-                let src_ag = (src >>> 8) &&& 0x00FF00FFu
-                let dst_ag = (dst >>> 8) &&& 0x00FF00FFu
-                let inline scale pair =
-                    let biased = pair * inv + 0x00800080u
-                    // Exact rounded /255 in each 16-bit lane, not /256.
-                    ((biased + ((biased >>> 8) &&& 0x00FF00FFu)) >>> 8) &&& 0x00FF00FFu
-                let out_rb = src_rb + scale dst_rb
-                let out_ag = src_ag + scale dst_ag
-                out_rb ||| (out_ag <<< 8)
+        let inline blend (src: uint32) (dst: uint32) = PixelRaster.blend src dst
 
 #if FABLE_COMPILER
     type Framebuffer = { W: int; H: int; Px: uint32[] }
