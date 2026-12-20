@@ -1864,19 +1864,21 @@ module Raster =
                 aSum <- aSum + int (Pixel.a ac) - int (Pixel.a rc)
                 dst.[y * w + x] <- Pixel.pack (byte (bSum / d)) (byte (gSum / d)) (byte (rSum / d)) (byte (aSum / d))
 
+    // A private raster (e.g. a shadow mask) is already a writable first
+    // buffer. Only filters whose input must survive need to copy it.
+    let private blurInPlace (pixels: uint32[]) w h radius =
+        if radius > 0 then
+            let scratch = Array.zeroCreate<uint32> (w * h)
+            for _pass = 1 to 3 do
+                boxBlurHInto pixels scratch w h radius
+                boxBlurVInto scratch pixels w h radius
+
     let boxBlur (px: uint32[]) (w: int) (h: int) (radius: int) =
         if radius <= 0 then px
         else
-            // Ping-pong between two buffers (2 allocs instead of 6)
-            let a = Array.copy px
-            let b = Array.zeroCreate px.Length
-            boxBlurHInto a b w h radius   // a -> b
-            boxBlurVInto b a w h radius   // b -> a
-            boxBlurHInto a b w h radius   // a -> b
-            boxBlurVInto b a w h radius   // b -> a
-            boxBlurHInto a b w h radius   // a -> b
-            boxBlurVInto b a w h radius   // b -> a
-            a
+            let result = Array.copy px
+            blurInPlace result w h radius
+            result
 
     let applyBrightness (px: uint32[]) (factor: float) =
         let clamp v = byte (max 0 (min 255 (int (float v * factor))))
@@ -2846,14 +2848,13 @@ module Raster =
                 let cropW = cropX1 - cropX0
                 let cropH = cropY1 - cropY0
                 if cropW > 0 && cropH > 0 then
-                    let tmp = getTempFb cropW cropH
+                    let blurred = Array.zeroCreate<uint32> (cropW * cropH)
                     let shadowContours =
                         shiftedShadowPath
                         |> List.map (translatePathSeg (float -cropX0) (float -cropY0))
                         |> flattenPath
-                    scanlineFill tmp shadowContours color EvenOdd
-                    let blurred = boxBlur (Framebuffer.snapshot tmp) cropW cropH blurRadius
-                    releaseTempFb tmp
+                    scanlineFill (Framebuffer.ofArray blurred cropW cropH) shadowContours color EvenOdd
+                    blurInPlace blurred cropW cropH blurRadius
                     let origContours =
                         origPath
                         |> List.map (translatePathSeg (float -cropX0) (float -cropY0))
