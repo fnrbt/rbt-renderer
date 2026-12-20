@@ -13,12 +13,16 @@ let inline rectangle x0 y0 x1 y1 vertex =
 type Solid =
     | FillRect of int * int * int * int * int
     | Triangle of int * int * int * int * int * int * int
-    // Replace the half-open clip for subsequent solids. Clear always covers the target.
+    // Replace the half-open clip for subsequent draws. Clear always covers the target.
     | SetClip of int * int * int * int
+    // Destination rectangle and source dimensions. Premultiplied BGRA, nearest sampling.
+    | Image of int * int * int * int * int * int
+    // Destination rectangle, font index and RGB ink. The owner expands the coverage mask.
+    | Glyph of int * int * int * int * int * int
 
 let private vertexCount command =
     match command with
-    | FillRect _ -> 6
+    | FillRect _ | Image _ | Glyph _ -> 6
     | Triangle _ -> 3
     | SetClip _ -> 0
 
@@ -39,24 +43,38 @@ let private ratio value scale =
         let bits = int (((int64 n <<< 23) + int64 (d / 2)) / int64 d)
         (if value < 0 then 1 <<< 31 else 0) ||| ((exp - 1) <<< 23) + bits
 
-// SUBMIT_3D payload for a fresh VirGL context with resources 3 and 4 attached.
+// SUBMIT_3D payload for a fresh VirGL context.
 // 3: 160x120 B8G8R8A8_UNORM PIPE_TEXTURE_2D render target, level/layer zero.
 // 4: R8_UNORM PIPE_BUFFER with VERTEX_BUFFER bind; no backing needed.
+// 5 onward: B8G8R8A8_UNORM sampler textures, one per Image/Glyph in draw order.
 let solidWords clear (commands: Solid[]) : int[] =
     let vertex = "VERT\nDCL IN[0..1]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\n0: MOV OUT[0], IN[0]\n1: MOV OUT[1], IN[1]\n2: END\n"
     let fragment = "FRAG\nDCL IN[0], GENERIC[0], LINEAR\nDCL OUT[0], COLOR\n0: MOV OUT[0], IN[0]\n1: END\n"
+    let sample = "FRAG\nDCL IN[0], GENERIC[0], LINEAR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nDCL OUT[0], COLOR\n0: TEX OUT[0], IN[0], SAMP[0], 2D\n1: END\n"
     let textWords (text: string) = (text.Length + 4) / 4  // Includes NUL and dword padding.
     let mutable count = 0
-    let mutable draws = 0
+    let mutable runs = 0
+    let mutable textures = 0
     let mutable startRun = true
     for i = 0 to commands.Length - 1 do
-        let n = vertexCount commands.[i]
-        if startRun && n > 0 then draws <- draws + 1
-        startRun <- n = 0
-        count <- count + n
-    // One vertex upload; each nonempty run needs a scissor and DRAW_VBO.
-    let fixedWords = 107 + count * 8 + draws * (4 + 13)
-    let words = Array.zeroCreate<int> (fixedWords + textWords vertex + textWords fragment)
+        let command = commands.[i]
+        count <- count + vertexCount command
+        match command with
+        | SetClip _ -> startRun <- true
+        | Image _ | Glyph _ ->
+            textures <- textures + 1
+            startRun <- true
+        | _ ->
+            if startRun then runs <- runs + 1
+            startRun <- false
+    // One position+color/UV upload. Each draw binds its fragment shader,
+    // sets the scissor and issues DRAW_VBO. Only allocate used shader stages.
+    let fixedWords = 98 + textWords vertex + count * 8 + (runs + textures) * (3 + 4 + 13)
+    let fillWords = if runs = 0 then 0 else 6 + textWords fragment
+    let textureWords =
+        if textures = 0 then 0
+        else 6 + textWords sample + 10 + 4 + textures * (7 + 4)
+    let words = Array.zeroCreate<int> (fixedWords + fillWords + textureWords)
     let mutable at = 0
     let emit word =
         words.[at] <- word
@@ -77,6 +95,7 @@ let solidWords clear (commands: Solid[]) : int[] =
                 if index < text.Length then
                     word <- word ||| (int text.[index] <<< (j * 8))
             emit word
+    let bindShader handle stage =
         packet 31 0 2         // BIND_SHADER
         emit handle; emit stage
 
@@ -85,8 +104,9 @@ let solidWords clear (commands: Solid[]) : int[] =
     packet 5 0 3             // SET_FRAMEBUFFER_STATE: one color surface, no depth/stencil.
     emit 1; emit 0; emit 1
 
-    create 1 11              // BLEND: disabled; color attachment 0 writes RGBA.
-    emit 2; emit 0; emit 0; emit (15 <<< 27)
+    create 1 11              // RGBA src-over: ONE, INV_SRC_ALPHA for premultiplied textures.
+    let over = 1 ||| (1 <<< 4) ||| (19 <<< 9) ||| (1 <<< 17) ||| (19 <<< 22)
+    emit 2; emit 0; emit 0; emit ((15 <<< 27) ||| (if textures > 0 then over else 0))
     for i = 1 to 7 do emit 0
     bind 1 2
     create 3 5               // DSA: no depth, stencil or alpha tests.
@@ -108,12 +128,14 @@ let solidWords clear (commands: Solid[]) : int[] =
     packet 9 0 (11 + count * 8)
     emit 4; emit 0; emit 0; emit (count * 32); emit 0
     emit 0; emit 0; emit 0; emit (count * 32); emit 1; emit 1
+    let position x y =
+        emit (ratio (x - 80) 80); emit (ratio (y - 60) 60); emit 0; emit 0x3f800000
     let painter rgb =
         let r = channel rgb 16
         let g = channel rgb 8
         let b = channel rgb 0
         fun x y ->
-            emit (ratio (x - 80) 80); emit (ratio (y - 60) 60); emit 0; emit 0x3f800000
+            position x y
             emit r; emit g; emit b; emit 0x3f800000
     for i = 0 to commands.Length - 1 do
         match commands.[i] with
@@ -121,8 +143,14 @@ let solidWords clear (commands: Solid[]) : int[] =
         | Triangle (x0, y0, x1, y1, x2, y2, rgb) ->
             let point = painter rgb
             point x0 y0; point x1 y1; point x2 y2
+        | Image (x0, y0, x1, y1, _, _) | Glyph (x0, y0, x1, y1, _, _) ->
+            rectangle x0 y0 x1 y1 (fun x y ->
+                position x y
+                emit (if x = x0 then 0 else 0x3f800000)
+                emit (if y = y0 then 0 else 0x3f800000)
+                emit 0; emit 0x3f800000)
         | SetClip _ -> ()
-    create 5 9               // Position and color, R32G32B32A32_FLOAT.
+    create 5 9               // Position and color/UV, R32G32B32A32_FLOAT.
     emit 5
     emit 0; emit 0; emit 0; emit 31
     emit 16; emit 0; emit 0; emit 31
@@ -131,14 +159,24 @@ let solidWords clear (commands: Solid[]) : int[] =
     emit 32; emit 0; emit 4
 
     shader 6 0 vertex
-    shader 7 1 fragment
+    bindShader 6 0
+    if runs > 0 then shader 7 1 fragment
+    if textures > 0 then
+        shader 8 1 sample
+        create 7 9            // SAMPLER_STATE: clamp to edge, nearest, no mipmaps.
+        emit 9; emit (2 ||| (2 <<< 3) ||| (2 <<< 6) ||| (2 <<< 11))
+        for i = 1 to 7 do emit 0
+        packet 18 0 3         // BIND_SAMPLER_STATES: fragment slot zero.
+        emit 1; emit 0; emit 9
     let xy x y = x ||| (y <<< 16)
     let mutable lo = 0
     let mutable hi = xy 160 120
     let mutable first = 0
     let mutable stop = 0
-    let draw () =
+    let mutable texture = 0
+    let draw shaderId =
         if stop > first then
+            bindShader shaderId 1
             packet 15 0 3    // SET_SCISSOR_STATE: slot 0, min XY, exclusive max XY.
             emit 0; emit lo; emit hi
             packet 8 0 12    // DRAW_VBO: non-indexed PIPE_PRIM_TRIANGLES.
@@ -148,13 +186,24 @@ let solidWords clear (commands: Solid[]) : int[] =
     for i = 0 to commands.Length - 1 do
         match commands.[i] with
         | SetClip (x0, y0, x1, y1) ->
-            draw ()
+            draw 7
             // Intersect before packing unsigned VirGL fields. An inverted
             // or disjoint interval becomes empty, never a negative extent.
             let left = max 0 (min 160 x0)
             let top = max 0 (min 120 y0)
             lo <- xy left top
             hi <- xy (max left (min 160 x1)) (max top (min 120 y1))
+        | Image _ | Glyph _ ->
+            draw 7
+            let view = 10 + texture
+            create 6 6        // SAMPLER_VIEW: level/layer zero, identity RGBA swizzle.
+            emit view; emit (5 + texture); emit 0x02000001; emit 0; emit 0
+            emit ((1 <<< 3) ||| (2 <<< 6) ||| (3 <<< 9))
+            packet 10 0 3     // SET_SAMPLER_VIEWS: fragment slot zero.
+            emit 1; emit 0; emit view
+            texture <- texture + 1
+            stop <- stop + 6
+            draw 8
         | solid -> stop <- stop + vertexCount solid
-    draw ()
+    draw 7
     words
