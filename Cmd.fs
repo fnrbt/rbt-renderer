@@ -55,7 +55,11 @@ type Cmd =
     | DrawBorder of rect: Rect * top: BorderSide * right: BorderSide * bottom: BorderSide * left: BorderSide * tl: float<px> * tr: float<px> * br: float<px> * bl: float<px>
     | BackdropFilter of clipPath: PathSeg list * fillRule: FillRule * filters: Filter list * cmds: Cmd list
     | Group3D of xform: Matrix4x4 * opacity: float * cmds: Cmd list
-#if !FABLE_COMPILER
+#if RBT
+    /// Execute the same pixel-space shader directly on hosts without a GL context.
+    | ShaderFill of rect: Rect * fragmentShader: (Gpu.vec2 -> Gpu.vec4)
+#endif
+#if !FABLE_COMPILER && !RBT
     /// One retained imperative GLES layer. GL backends invoke it in scene order;
     /// software backends skip it. The stable layer object owns its GPU resources.
     | RetainedGlesLayer of bounds: Rect * layer: IGlesLayer
@@ -138,5 +142,7 @@ module Cmd =
         | Group3D (xform, _, children) -> Group3D (xform, 1.0, shapeChildren children)
 #if !FABLE_COMPILER
         | ShaderFill (r, _) -> FillRect (r, Color.white)
+#if !RBT
         | RetainedGlesLayer _ -> cmd
+#endif
 #endif

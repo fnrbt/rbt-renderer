@@ -2,7 +2,7 @@ namespace Rbt.Renderer
 
 open System
 open System.Collections.Generic
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !RBT
 open System.IO
 open System.Runtime.CompilerServices
 #endif
@@ -11,21 +11,27 @@ module Text =
 
     // ── Types ──
 
+#if !RBT
     type OutlineFontData = {
         OtFont: Rbt.OpenType.Font.Font
         ShFont: Rbt.Shaper.Shaper.ParsedFont
         TextFont: global.Rbt.Text.Engine.TextFont
     }
+#endif
 
     type FontFace =
+#if !RBT
         | OutlineFace of OutlineFontData
+#endif
         | BitmapFace of Pcf.Font
 
     type FontData = {
+#if !RBT
         // Kept for existing callers that inspect Rbt.OpenType data directly.
         // Bitmap fonts have these as default/null values; use helpers below in renderer code.
         OtFont: Rbt.OpenType.Font.Font
         ShFont: Rbt.Shaper.Shaper.ParsedFont
+#endif
         Face: FontFace
         Id: int
     }
@@ -41,7 +47,9 @@ module Text =
         Font: FontData
         FontSize: float
         Glyphs: PositionedGlyph[]
+#if !RBT
         Direction: Rbt.Shaper.Shaper.TextDirection
+#endif
     }
 
     type BitmapGlyph = {
@@ -55,31 +63,43 @@ module Text =
 
     // ── Font loading + cache ──
 
-    let private fontCache = Dictionary<int, FontData>()
     let mutable private nextFontId = 1
+#if !RBT
+    let private fontCache = Dictionary<int, FontData>()
     // Font loading happens concurrently (e.g. several @font-face downloads register
     // in parallel Tasks). fontCache/nextFontId/the text-engine registry are not
     // thread-safe, so serialize every loader body through this lock (Monitor is
     // re-entrant, so loaders that delegate to other loaders are fine).
     let private loadLock = obj()
+#endif
 
     let private allocFontId () =
         let id = nextFontId
         nextFontId <- nextFontId + 1
         id
 
+#if !RBT
     let private makeOutlineFont (otFont: Rbt.OpenType.Font.Font) (shFont: Rbt.Shaper.Shaper.ParsedFont) =
         { OtFont = otFont
           ShFont = shFont
           Face = OutlineFace { OtFont = otFont; ShFont = shFont; TextFont = global.Rbt.Text.Engine.createFont shFont }
           Id = allocFontId () }
 
+#endif
+
     let private makeBitmapFont (pcfFont: Pcf.Font) =
-        { OtFont = Unchecked.defaultof<Rbt.OpenType.Font.Font>
+        { Face = BitmapFace pcfFont
+#if !RBT
+          OtFont = Unchecked.defaultof<Rbt.OpenType.Font.Font>
           ShFont = Unchecked.defaultof<Rbt.Shaper.Shaper.ParsedFont>
-          Face = BitmapFace pcfFont
+#endif
           Id = allocFontId () }
 
+#if RBT
+    // The resource owner loads each face once and shares the FontData. No
+    // ambient filesystem, global byte-identity cache or monitor is required.
+    let loadPcf (data: byte[]) : FontData = makeBitmapFont (Pcf.load data)
+#else
     let private cacheKey tag (data: byte[]) =
 #if FABLE_COMPILER
         (tag * 31) ^^^ LanguagePrimitives.PhysicalHash data
@@ -218,9 +238,12 @@ module Text =
             fontCache.[hash] <- fd
             fd)
 
+#endif
+
     let fontId (font: FontData) =
         font.Id
 
+#if !RBT
     let tryOpenTypeFont (font: FontData) =
         match font.Face with
         | OutlineFace outline -> Some outline.OtFont
@@ -284,6 +307,8 @@ module Text =
         | ArcTo (rx, ry, rot, la, sw, pt) -> ArcTo (rx * s, ry * s, rot, la, sw, tr pt)
         | Close -> Close
 
+#endif
+
     // ── Bitmap glyphs ──
 
     let private scaleBitmapGlyph sourcePpem targetPpem (glyph: Pcf.GlyphBitmap) =
@@ -298,8 +323,13 @@ module Text =
               BearingX = int (round (float glyph.BearingX * scale))
               BearingY = int (round (float glyph.BearingY * scale))
               ByteSize = 0 }
-        elif abs (scale - 1.0) < 0.000001 then
+        elif sourcePpem = targetPpem then
+#if RBT
+            // Native compositing treats the shared strike as read-only.
+            { Alpha = glyph.Alpha
+#else
             { Alpha = Array.copy glyph.Alpha
+#endif
               W = glyph.W
               H = glyph.H
               BearingX = glyph.BearingX
@@ -324,7 +354,9 @@ module Text =
 
     let tryGlyphBitmap (font: FontData) (glyphId: int) (ppem: int) =
         match font.Face with
+#if !RBT
         | OutlineFace _ -> None
+#endif
         | BitmapFace pcfFont ->
             Pcf.glyphBitmap pcfFont glyphId
             |> Option.map (scaleBitmapGlyph pcfFont.PixelSize ppem)
@@ -333,25 +365,34 @@ module Text =
 
     let unitsPerEm (font: FontData) : float =
         match font.Face with
+#if !RBT
         | OutlineFace outline -> global.Rbt.Text.Engine.unitsPerEm outline.TextFont
+#endif
         | BitmapFace pcfFont -> float pcfFont.PixelSize
 
     let ascender (font: FontData) (fontSize: float) : float =
         match font.Face with
+#if !RBT
         | OutlineFace outline -> global.Rbt.Text.Engine.ascender outline.TextFont fontSize
+#endif
         | BitmapFace pcfFont -> float pcfFont.Ascender * fontSize / unitsPerEm font
 
     let descender (font: FontData) (fontSize: float) : float =
         match font.Face with
+#if !RBT
         | OutlineFace outline -> global.Rbt.Text.Engine.descender outline.TextFont fontSize
+#endif
         | BitmapFace pcfFont -> -float pcfFont.Descender * fontSize / unitsPerEm font
 
     let lineHeight (font: FontData) (fontSize: float) : float =
         match font.Face with
+#if !RBT
         | OutlineFace outline -> global.Rbt.Text.Engine.lineHeight outline.TextFont fontSize
+#endif
         | BitmapFace pcfFont ->
             float (pcfFont.Ascender + pcfFont.Descender) * fontSize / unitsPerEm font
 
+#if !RBT
     /// Windows-style ascent in screen pixels — uses OS/2 winAscent if
     /// available, falling back to hhea ascender + lineGap. Excel, Word, GDI
     /// and most native Win32 text apps anchor their box layout on these:
@@ -368,10 +409,12 @@ module Text =
             | Some os2 -> (os2.FsSelection &&& 128us) <> 0us
             | None -> false
         | BitmapFace _ -> false
+#endif
 
     let winAscent (font: FontData) (fontSize: float) : float =
         match font.Face with
         | BitmapFace _ -> ascender font fontSize
+#if !RBT
         | OutlineFace outline ->
             match outline.OtFont.OS2 with
             | Some os2 when not (useTypoMetrics font) ->
@@ -382,10 +425,12 @@ module Text =
             | None ->
                 ascender font fontSize
 
+#endif
     let winDescent (font: FontData) (fontSize: float) : float =
         // Positive number; baseline-to-em-bottom distance.
         match font.Face with
         | BitmapFace pcfFont -> float pcfFont.Descender * fontSize / unitsPerEm font
+#if !RBT
         | OutlineFace outline ->
             match outline.OtFont.OS2 with
             | Some os2 when not (useTypoMetrics font) ->
@@ -395,19 +440,29 @@ module Text =
             | None ->
                 - (descender font fontSize)
 
+#endif
     let winLineHeight (font: FontData) (fontSize: float) : float =
         winAscent font fontSize + winDescent font fontSize
 
     /// True iff the font maps `codepoint` to a real glyph.
     let hasGlyph (font: FontData) (codepoint: int) : bool =
         match font.Face with
+#if !RBT
         | OutlineFace outline ->
             Rbt.Shaper.OpenType.Types.CmapLookup.lookup outline.ShFont.Cmap codepoint <> 0
+#endif
         | BitmapFace pcfFont ->
             Pcf.hasGlyph pcfFont codepoint
 
     // ── Layout engine ──
 
+    let private bitmapGlyphId (pcfFont: Pcf.Font) cp =
+        Pcf.glyphIndexOrDefault pcfFont cp |> Option.defaultValue 0
+
+    let private bitmapAdvance pcfFont scale glyphId =
+        float (Pcf.glyphAdvance pcfFont glyphId) * scale
+
+#if !RBT
     let private layoutCache = Dictionary<int * string, GlyphRun list>()
     let private layoutCacheMaxEntries = 512
 
@@ -436,8 +491,8 @@ module Text =
             let mutable x = cursorX
             let glyphs =
                 [| for cp in codepoints do
-                    let glyphId = Pcf.glyphIndexOrDefault pcfFont cp |> Option.defaultValue 0
-                    let adv = float (Pcf.glyphAdvance pcfFont glyphId) * scale
+                    let glyphId = bitmapGlyphId pcfFont cp
+                    let adv = bitmapAdvance pcfFont scale glyphId
                     yield { GlyphId = glyphId; X = x; Y = 0.0; XAdv = adv }
                     x <- x + adv |]
             { Font = font; FontSize = fontSize; Glyphs = glyphs; Direction = dir }, x
@@ -453,17 +508,84 @@ module Text =
         (codepoint >= 0xfb50 && codepoint <= 0xfdff) || // Arabic presentation forms
         (codepoint >= 0xfe70 && codepoint <= 0xfeff)
 
+#endif
+
     let private chooseFallbackFont (fonts: FontData list) codepoint =
+#if !RBT
         if prefersOutlineShaping codepoint then
             fonts
             |> List.tryFind (fun font -> hasOutlines font && hasGlyph font codepoint)
             |> Option.orElseWith (fun () -> fonts |> List.tryFind (fun font -> hasGlyph font codepoint))
             |> Option.defaultValue fonts.Head
         else
+#endif
             fonts
             |> List.tryFind (fun font -> hasGlyph font codepoint)
             |> Option.defaultValue fonts.Head
 
+#if RBT
+    // PCF maps BMP codepoints. The embedded strikes are left-to-right;
+    // consume a supplementary scalar as one missing glyph, not two UTF-16 units.
+    let private scalarAt (text: string) i =
+        let c = int text.[i]
+        if c >= 0xd800 && c <= 0xdbff && i + 1 < text.Length then
+            let low = int text.[i + 1]
+            if low >= 0xdc00 && low <= 0xdfff then
+                0x10000 + ((c - 0xd800) <<< 10) + low - 0xdc00
+            else c
+        else c
+
+    // Width-only layout uses the same pen and fallback choices without
+    // allocating glyph arrays (e.g. when Wisp measures candidate line breaks).
+    let private walkBitmap (fonts: FontData list) size (text: string) emit =
+        match fonts with
+        | [] -> 0.0
+        | first :: rest ->
+            let mutable x = 0.0
+            let mutable i = 0
+            let mutable font = first
+            let mutable scale = size / unitsPerEm first
+            while i < text.Length do
+                let cp = scalarAt text i
+                i <- i + (if cp > 0xffff then 2 else 1)
+                if not (List.isEmpty rest) then
+                    let selected = chooseFallbackFont fonts cp
+                    if selected.Id <> font.Id then
+                        font <- selected
+                        scale <- size / unitsPerEm font
+                let (BitmapFace pcf) = font.Face
+                let glyphId = bitmapGlyphId pcf cp
+                let advance = Math.Round(bitmapAdvance pcf scale glyphId, MidpointRounding.AwayFromZero)
+                match emit with
+                | None -> ()
+                | Some draw -> draw font glyphId x advance
+                x <- x + advance
+            x
+
+    let layoutWithFallback (fonts: FontData list) size text =
+        match fonts with
+        | [] -> []
+        | first :: _ ->
+            let mutable runs = []
+            let mutable current = first
+            let glyphs = ResizeArray<PositionedGlyph>()
+            let flush () =
+                if glyphs.Count > 0 then
+                    runs <- { Font = current; FontSize = size; Glyphs = glyphs.ToArray() } :: runs
+                    glyphs.Clear()
+            let place font glyphId x advance =
+                if font.Id <> current.Id then
+                    flush ()
+                    current <- font
+                glyphs.Add { GlyphId = glyphId; X = x; Y = 0.0; XAdv = advance }
+            walkBitmap fonts size text (Some place) |> ignore
+            flush ()
+            List.rev runs
+
+    let layout font size text = layoutWithFallback [ font ] size text
+    let measureWidthWithFallback fonts size text = walkBitmap fonts size text None
+    let measureWidth font size text = walkBitmap [ font ] size text None
+#else
     let private layoutRuns (fonts: FontData list) (fontSize: float) (text: string) : GlyphRun list =
         match fonts with
         | [] -> []
@@ -634,3 +756,4 @@ module Text =
         outlineCache.Clear()
         monoFontCache.Clear()
         global.Rbt.Text.Engine.clearCaches()
+#endif

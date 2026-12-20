@@ -1,12 +1,13 @@
 namespace Rbt.Renderer
 
 open System
-open System.Collections.Generic
+#if !RBT
 #if !FABLE_COMPILER
 open System.IO
 open System.IO.Compression
 #endif
 open System.Text
+#endif
 
 module Pcf =
 
@@ -15,6 +16,12 @@ module Pcf =
 
     [<Literal>]
     let private pcfProperties = 1u <<< 0
+
+    [<Literal>]
+    let private pcfAccelerators = 1u <<< 1
+
+    [<Literal>]
+    let private pcfBdfAccelerators = 1u <<< 8
 
     [<Literal>]
     let private pcfMetrics = 1u <<< 2
@@ -52,8 +59,16 @@ module Pcf =
     }
 
     type Font = {
+#if RBT
+        // Keep the packed strike and its constant-time character index. The
+        // native rasterizer caches the decoded masks it actually paints.
+        Metrics: GlyphMetric[]
+        ReadGlyph: int -> GlyphBitmap option
+        Lookup: int -> int option
+#else
         Glyphs: GlyphBitmap option[]
         Encoding: Map<int, int>
+#endif
         DefaultGlyph: int option
         PixelSize: int
         Ascender: int
@@ -112,10 +127,16 @@ module Pcf =
         while stop < limit && data.[stop] <> 0uy do
             stop <- stop + 1
         if start >= 0 && stop >= start && stop <= data.Length then
+#if RBT
+            String(Array.init (stop - start) (fun i ->
+                let c = data.[start + i]
+                if c > 127uy then '?' else char c))
+#else
 #if FABLE_COMPILER
             Encoding.UTF8.GetString(Array.sub data start (stop - start))
 #else
             Encoding.ASCII.GetString(data, start, stop - start)
+#endif
 #endif
         else
             ""
@@ -123,7 +144,7 @@ module Pcf =
     let isPcfData (data: byte[]) =
         data.Length >= 8 && readU32LE data 0 = pcfMagic
 
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !RBT
     let private readPossiblyGzipFile (path: string) =
         let raw = File.ReadAllBytes path
         if raw.Length >= 2 && raw.[0] = 0x1fuy && raw.[1] = 0x8buy then
@@ -141,7 +162,7 @@ module Pcf =
             invalidArg "data" "Not a PCF font."
 
         let count = int (readU32LE data 4)
-        if count < 0 || 8 + count * 16 > data.Length then
+        if count < 0 || count > (data.Length - 8) / 16 then
             invalidArg "data" "Invalid PCF table directory."
 
         Array.init count (fun i ->
@@ -156,7 +177,7 @@ module Pcf =
 
     let private parseProperties (data: byte[]) (entry: TableEntry) =
         let off = entry.Offset
-        if off < 0 || off + 8 > data.Length then
+        if off < 0 || off > data.Length - 8 then
             Map.empty
         else
             let format = readU32LE data off
@@ -164,44 +185,33 @@ module Pcf =
             let count = int (readU32 big data (off + 4))
             let propsStart = off + 8
             let stringsSizeOffset = align4 (propsStart + count * 9)
-            if count < 0 || stringsSizeOffset + 4 > data.Length then
+            if count < 0 || count > (data.Length - propsStart) / 9 || stringsSizeOffset > data.Length - 4 then
                 Map.empty
             else
                 let stringBytes = int (readU32 big data stringsSizeOffset)
                 let stringsStart = stringsSizeOffset + 4
-                let stringsLimit = min data.Length (stringsStart + max 0 stringBytes)
+                let stringsLimit = stringsStart + min (data.Length - stringsStart) (max 0 stringBytes)
 
-                let rawProps =
-                    [ for i = 0 to count - 1 do
-                        let p = propsStart + i * 9
-                        if p + 9 <= data.Length then
-                            let nameOffset = int (readU32 big data p)
-                            let isString = data.[p + 4] <> 0uy
-                            let value = int (readU32 big data (p + 5))
-                            yield (nameOffset, isString, value) ]
-
-                rawProps
-                |> List.choose (fun (nameOffset, isString, value) ->
-                    let nameStart = stringsStart + nameOffset
-                    if nameStart < stringsStart || nameStart >= stringsLimit then
-                        None
-                    else
+                let mutable properties = Map.empty
+                for i = 0 to count - 1 do
+                    let p = propsStart + i * 9
+                    let nameStart = stringsStart + int (readU32 big data p)
+                    if nameStart >= stringsStart && nameStart < stringsLimit then
                         let name = cString data nameStart stringsLimit
-                        if String.IsNullOrEmpty name then
-                            None
-                        elif isString then
-                            let valueStart = stringsStart + value
-                            if valueStart < stringsStart || valueStart >= stringsLimit then
-                                Some (name, PropertyString "")
-                            else
-                                Some (name, PropertyString (cString data valueStart stringsLimit))
-                        else
-                            Some (name, PropertyNumber value))
-                |> Map.ofList
+                        if name.Length > 0 then
+                            let value = int (readU32 big data (p + 5))
+                            let prop =
+                                if data.[p + 4] = 0uy then PropertyNumber value
+                                else
+                                    let pos = stringsStart + value
+                                    if pos < stringsStart || pos >= stringsLimit then PropertyString ""
+                                    else PropertyString (cString data pos stringsLimit)
+                            properties <- Map.add name prop properties
+                properties
 
     let private parseMetrics (data: byte[]) (entry: TableEntry) =
         let off = entry.Offset
-        if off < 0 || off + 6 > data.Length then
+        if off < 0 || off > data.Length - 6 then
             [||]
         else
             let format = readU32LE data off
@@ -209,45 +219,33 @@ module Pcf =
             if (format &&& pcfCompressedMetrics) <> 0u then
                 let count = readU16 big data (off + 4)
                 let metricsStart = off + 6
+                if count > (data.Length - metricsStart) / 5 then
+                    invalidArg "data" "Truncated compressed PCF metrics."
                 Array.init count (fun i ->
                     let p = metricsStart + i * 5
-                    if p + 5 <= data.Length then
-                        let b j = int data.[p + j] - 0x80
-                        { LeftSideBearing = b 0
-                          RightSideBearing = b 1
-                          CharacterWidth = b 2
-                          Ascent = b 3
-                          Descent = b 4
-                          Attributes = 0 }
-                    else
-                        { LeftSideBearing = 0
-                          RightSideBearing = 0
-                          CharacterWidth = 0
-                          Ascent = 0
-                          Descent = 0
-                          Attributes = 0 })
+                    let b j = int data.[p + j] - 0x80
+                    { LeftSideBearing = b 0
+                      RightSideBearing = b 1
+                      CharacterWidth = b 2
+                      Ascent = b 3
+                      Descent = b 4
+                      Attributes = 0 })
             else
-                if off + 8 > data.Length then
+                if off > data.Length - 8 then
                     [||]
                 else
                     let count = int (readU32 big data (off + 4))
                     let metricsStart = off + 8
+                    if count < 0 || count > (data.Length - metricsStart) / 12 then
+                        invalidArg "data" "Invalid PCF metrics count."
                     Array.init count (fun i ->
                         let p = metricsStart + i * 12
-                        if p + 12 <= data.Length then
-                            { LeftSideBearing = readI16 big data p
-                              RightSideBearing = readI16 big data (p + 2)
-                              CharacterWidth = readI16 big data (p + 4)
-                              Ascent = readI16 big data (p + 6)
-                              Descent = readI16 big data (p + 8)
-                              Attributes = readU16 big data (p + 10) }
-                        else
-                            { LeftSideBearing = 0
-                              RightSideBearing = 0
-                              CharacterWidth = 0
-                              Ascent = 0
-                              Descent = 0
-                              Attributes = 0 })
+                        { LeftSideBearing = readI16 big data p
+                          RightSideBearing = readI16 big data (p + 2)
+                          CharacterWidth = readI16 big data (p + 4)
+                          Ascent = readI16 big data (p + 6)
+                          Descent = readI16 big data (p + 8)
+                          Attributes = readU16 big data (p + 10) })
 
     let private paddedRowBytes width glyphPadBytes =
         let bits = max 0 width
@@ -255,8 +253,8 @@ module Pcf =
 
     let private parseBitmaps (data: byte[]) (entry: TableEntry) (metrics: GlyphMetric[]) =
         let off = entry.Offset
-        if off < 0 || off + 8 > data.Length then
-            Array.empty
+        if off < 0 || off > data.Length - 8 then
+            0, (fun _ -> None)
         else
             let format = readU32LE data off
             let big = isBigEndian format
@@ -267,24 +265,22 @@ module Pcf =
             let sizesStart = offsetsStart + count * 4
             let bitmapStart = sizesStart + 16
 
-            if count < 0 || sizesStart + 16 > data.Length then
-                Array.empty
+            if count < 0 || count > (data.Length - offsetsStart - 16) / 4 || sizesStart > data.Length - 16 then
+                0, (fun _ -> None)
             else
-                let offsets =
-                    Array.init count (fun i -> int (readU32 big data (offsetsStart + i * 4)))
                 let sizeIndex = int (format &&& 0x3u)
                 let bitmapSize = int (readU32 big data (sizesStart + sizeIndex * 4))
-                let bitmapLimit = min data.Length (bitmapStart + max 0 bitmapSize)
+                let bitmapLimit = bitmapStart + min (data.Length - bitmapStart) (max 0 bitmapSize)
 
-                Array.init count (fun i ->
-                    if i >= metrics.Length then
+                let readGlyph i =
+                    if i < 0 || i >= count || i >= metrics.Length then
                         None
                     else
                         let m = metrics.[i]
                         let w = max 0 (m.RightSideBearing - m.LeftSideBearing)
                         let h = max 0 (m.Ascent + m.Descent)
                         let rowBytes = paddedRowBytes w glyphPadBytes
-                        let src = bitmapStart + offsets.[i]
+                        let src = bitmapStart + int (readU32 big data (offsetsStart + i * 4))
 
                         if w = 0 || h = 0 then
                             Some {
@@ -296,7 +292,7 @@ module Pcf =
                                 Advance = m.CharacterWidth
                                 ByteSize = 0
                             }
-                        elif rowBytes <= 0 || src < bitmapStart || src + rowBytes * h > bitmapLimit then
+                        elif rowBytes <= 0 || src < bitmapStart || h > (bitmapLimit - src) / rowBytes || w > System.Int32.MaxValue / h then
                             None
                         else
                             let alpha = Array.zeroCreate<byte> (w * h)
@@ -320,60 +316,59 @@ module Pcf =
                                 BearingY = -m.Ascent
                                 Advance = m.CharacterWidth
                                 ByteSize = alpha.Length
-                            })
+                            }
+                count, readGlyph
 
-    let private parseEncoding (data: byte[]) (entry: TableEntry) =
-        let off = entry.Offset
-        if off < 0 || off + 14 > data.Length then
-            Map.empty, None
+    let private parseEncoding (data: byte[]) (entry: TableEntry option) =
+        let off = match entry with Some table -> table.Offset | None -> -1
+        if off < 0 || off > data.Length - 14 then
+            (fun _ -> None), None, 0, -1
         else
-            let format = readU32LE data off
-            let big = isBigEndian format
-            let minCharOrByte2 = readU16 big data (off + 4)
-            let maxCharOrByte2 = readU16 big data (off + 6)
-            let minByte1 = readU16 big data (off + 8)
-            let maxByte1 = readU16 big data (off + 10)
+            let big = isBigEndian (readU32LE data off)
+            let minCol = readU16 big data (off + 4)
+            let maxCol = readU16 big data (off + 6)
+            let minRow = readU16 big data (off + 8)
+            let maxRow = readU16 big data (off + 10)
             let defaultChar = readU16 big data (off + 12)
-
-            if maxCharOrByte2 < minCharOrByte2 || maxByte1 < minByte1 then
-                Map.empty, None
+            let cols = maxCol - minCol + 1
+            let values = off + 14
+            let linear = minRow = 0 && maxRow = 0
+            let lookup cp =
+                let row = if linear then 0 else cp >>> 8
+                let col = if linear then cp else cp &&& 255
+                if row < minRow || row > maxRow || col < minCol || col > maxCol then None
+                else
+                    let pos = values + 2 * ((row - minRow) * cols + col - minCol)
+                    if pos > data.Length - 2 then None
+                    else
+                        let glyph = readU16 big data pos
+                        if glyph = 0xffff then None else Some glyph
+            if maxRow > 255 || (not linear && maxCol > 255) || cols <= 0 || maxRow < minRow then
+                (fun _ -> None), None, 0, -1
             else
-                let valuesStart = off + 14
-                let values = Dictionary<int, int>()
-                let mutable p = valuesStart
+                lookup, lookup defaultChar, (minRow <<< 8) + minCol, (maxRow <<< 8) + maxCol
 
-                for b1 = minByte1 to maxByte1 do
-                    for b2 = minCharOrByte2 to maxCharOrByte2 do
-                        if p + 2 <= data.Length then
-                            let glyph = readU16 big data p
-                            if glyph <> 0xffff then
-                                let codepoint =
-                                    if minByte1 = 0 && maxByte1 = 0 then
-                                        b2
-                                    else
-                                        (b1 <<< 8) ||| b2
-                                values.[codepoint] <- glyph
-                            p <- p + 2
-
-                let encoding =
-                    values
-                    |> Seq.map (fun kv -> kv.Key, kv.Value)
-                    |> Map.ofSeq
-
-                let defaultGlyph =
-                    match encoding.TryFind defaultChar with
-                    | Some glyph -> Some glyph
-                    | None -> None
-
-                encoding, defaultGlyph
+    // bdftopcf moves FONT_ASCENT and FONT_DESCENT into the accelerator table.
+    // These are the line metrics, not the ink extents of the tallest accents.
+    let private lineMetrics data entries =
+        let table =
+            match findTable pcfBdfAccelerators entries with
+            | Some entry -> Some entry
+            | None -> findTable pcfAccelerators entries
+        match table with
+        | Some entry when entry.Offset >= 0 && entry.Offset <= Array.length data - 20 ->
+            let off = entry.Offset
+            let big = isBigEndian (readU32LE data off)
+            Some (int (readU32 big data (off + 12)), int (readU32 big data (off + 16)))
+        | _ -> None
 
     let private tryNumber name (properties: Map<string, PropertyValue>) =
-        match properties.TryFind name with
+        match Map.tryFind name properties with
         | Some (PropertyNumber value) -> Some value
         | _ -> None
 
     let private tryString name (properties: Map<string, PropertyValue>) =
-        match properties.TryFind name with
+        match Map.tryFind name properties with
         | Some (PropertyString value) when not (String.IsNullOrEmpty value) -> Some value
         | _ -> None
 
@@ -385,7 +380,7 @@ module Pcf =
             | Some entry -> parseMetrics data entry
             | None -> invalidArg "data" "PCF font has no metrics table."
 
-        let glyphs =
+        let glyphCount, readGlyph =
             match findTable pcfBitmaps entries with
             | Some entry -> parseBitmaps data entry metrics
             | None -> invalidArg "data" "PCF font has no bitmap table."
@@ -395,38 +390,47 @@ module Pcf =
             | Some entry -> parseProperties data entry
             | None -> Map.empty
 
-        let encoding, defaultGlyph =
-            match findTable pcfEncodings entries with
-            | Some entry -> parseEncoding data entry
-            | None -> Map.empty, None
+        let lookup, defaultGlyph, first, last = parseEncoding data (findTable pcfEncodings entries)
+#if !RBT
+        let mutable encoding = Map.empty
+        for codepoint = first to last do
+            match lookup codepoint with
+            | Some glyph -> encoding <- Map.add codepoint glyph encoding
+            | None -> ()
+#endif
 
-        let maxAscent =
-            metrics
-            |> Array.fold (fun acc m -> max acc m.Ascent) 0
-        let maxDescent =
-            metrics
-            |> Array.fold (fun acc m -> max acc m.Descent) 0
+        let mutable maxAscent = 0
+        let mutable maxDescent = 0
+        let mutable totalAdvance = 0
+        let mutable advancing = 0
+        for m in metrics do
+            maxAscent <- max maxAscent m.Ascent
+            maxDescent <- max maxDescent m.Descent
+            if m.CharacterWidth > 0 then
+                totalAdvance <- totalAdvance + m.CharacterWidth
+                advancing <- advancing + 1
 
-        let ascender = tryNumber "FONT_ASCENT" properties |> Option.defaultValue maxAscent
-        let descender = tryNumber "FONT_DESCENT" properties |> Option.defaultValue maxDescent
+        let ascent, descent = lineMetrics data entries |> Option.defaultValue (maxAscent, maxDescent)
+        let ascender = tryNumber "FONT_ASCENT" properties |> Option.defaultValue ascent
+        let descender = tryNumber "FONT_DESCENT" properties |> Option.defaultValue descent
         let pixelSize =
             tryNumber "PIXEL_SIZE" properties
             |> Option.defaultWith (fun () -> max 1 (ascender + descender))
             |> max 1
 
         let defaultAdvance =
-            metrics
-            |> Array.map (fun m -> m.CharacterWidth)
-            |> Array.filter (fun w -> w > 0)
-            |> fun widths ->
-                if widths.Length = 0 then
-                    pixelSize
-                else
-                    widths |> Array.averageBy float |> round |> int
+            if advancing = 0 then pixelSize
+            else int (round (float totalAdvance / float advancing))
 
-        { Glyphs = glyphs
+        { DefaultGlyph = defaultGlyph
+#if RBT
+          Metrics = metrics
+          ReadGlyph = readGlyph
+          Lookup = lookup
+#else
+          Glyphs = Array.init glyphCount readGlyph
           Encoding = encoding
-          DefaultGlyph = defaultGlyph
+#endif
           PixelSize = pixelSize
           Ascender = ascender
           Descender = descender
@@ -434,16 +438,24 @@ module Pcf =
           Properties = properties
           Name = tryString "FONT" properties }
 
-#if !FABLE_COMPILER
+#if !FABLE_COMPILER && !RBT
     let loadFile (path: string) : Font =
         readPossiblyGzipFile path |> load
 #endif
 
-    let hasGlyph (font: Font) (codepoint: int) =
-        font.Encoding.ContainsKey codepoint
-
     let glyphIndex (font: Font) (codepoint: int) =
-        font.Encoding.TryFind codepoint
+#if RBT
+        font.Lookup codepoint
+#else
+        Map.tryFind codepoint font.Encoding
+#endif
+
+    let hasGlyph (font: Font) (codepoint: int) =
+#if RBT
+        Option.isSome (glyphIndex font codepoint)
+#else
+        Map.containsKey codepoint font.Encoding
+#endif
 
     let glyphIndexOrDefault (font: Font) (codepoint: int) =
         match glyphIndex font codepoint with
@@ -451,12 +463,21 @@ module Pcf =
         | None -> font.DefaultGlyph
 
     let glyphBitmap (font: Font) (glyphId: int) =
+#if RBT
+        font.ReadGlyph glyphId
+#else
         if glyphId >= 0 && glyphId < font.Glyphs.Length then
             font.Glyphs.[glyphId]
         else
             None
+#endif
 
     let glyphAdvance (font: Font) (glyphId: int) =
+#if RBT
+        if glyphId < 0 || glyphId >= font.Metrics.Length then font.DefaultAdvance
+        else font.Metrics.[glyphId].CharacterWidth
+#else
         match glyphBitmap font glyphId with
         | Some glyph -> glyph.Advance
         | None -> font.DefaultAdvance
+#endif

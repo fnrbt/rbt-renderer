@@ -1,10 +1,12 @@
 namespace Rbt.Renderer
 
+#if !RBT
 open System
 open System.Collections.Generic
 open Microsoft.FSharp.Quotations
 open Microsoft.FSharp.Quotations.Patterns
 open Microsoft.FSharp.Quotations.DerivedPatterns
+#endif
 
 // GPU types for quotation-based shader generation
 module Gpu =
@@ -43,21 +45,32 @@ module Gpu =
         let mix (a: float32) (b: float32) (t: float32) : float32 = a + (b - a) * t
         let mixV4 (a: vec4) (b: vec4) (t: float32) : vec4 = { x = a.x + (b.x - a.x) * t; y = a.y + (b.y - a.y) * t; z = a.z + (b.z - a.z) * t; w = a.w + (b.w - a.w) * t }
         let clamp (v: float32) (lo: float32) (hi: float32) : float32 = max lo (min hi v)
+#if RBT
+        let atan2' (y: float32) (x: float32) = float32 (Rbt.Stdlib.Trig.atan2 (float y) (float x))
+        let sin' (v: float32) = float32 (Rbt.Stdlib.Trig.sin (float v))
+        let cos' (v: float32) = float32 (Rbt.Stdlib.Trig.cos (float v))
+#else
         let atan2' (y: float32) (x: float32) : float32 = atan2 y x
+        let sin' (v: float32) : float32 = sin v
+        let cos' (v: float32) : float32 = cos v
+#endif
         let floor' (v: float32) : float32 = floor v
         let sqrt' (v: float32) : float32 = sqrt v
         let abs' (v: float32) : float32 = abs v
         let step (edge: float32) (v: float32) : float32 = if v < edge then 0.0f else 1.0f
         let fract (v: float32) : float32 = v - floor v
-        let sin' (v: float32) : float32 = sin v
-        let cos' (v: float32) : float32 = cos v
         let mod' (a: float32) (b: float32) : float32 = a - b * floor (a / b)
         let smoothstep (e0: float32) (e1: float32) (v: float32) : float32 =
             let t = max 0.0f (min 1.0f ((v - e0) / (e1 - e0))) in t * t * (3.0f - 2.0f * t)
+#if RBT
+        let pow' (a: float32) (b: float32) = float32 (Rbt.Stdlib.Trig.pow (float a) (float b))
+#else
         let pow' (a: float32) (b: float32) : float32 = a ** b
-        let texture2D (sampler: int) (uv: vec2) : vec4 = mkVec4 0.0f 0.0f 0.0f 0.0f
+#endif
         let min' (a: float32) (b: float32) : float32 = min a b
         let max' (a: float32) (b: float32) : float32 = max a b
+#if !RBT
+        let texture2D (sampler: int) (uv: vec2) : vec4 = mkVec4 0.0f 0.0f 0.0f 0.0f
         let callGlsl (name: string) (a: float32) (b: float32) (c: float32) (d: float32) (e: float32) (f: float32) : vec4 = mkVec4 0.0f 0.0f 0.0f 0.0f
         let uniformFloat (name: string) : float32 = 0.0f
         let uniformVec2 (name: string) : vec2 = mkVec2 0.0f 0.0f
@@ -1256,3 +1269,4 @@ void main() {
                     let invDa = 1.0f - da in let invSa = 1.0f - sa
                     mkVec4 (invDa * src.x + invSa * dst.x + sa * da * br.x) (invDa * src.y + invSa * dst.y + sa * da * br.y) (invDa * src.z + invSa * dst.z + sa * da * br.z) oa @>
             |> compilePostProcess
+#endif

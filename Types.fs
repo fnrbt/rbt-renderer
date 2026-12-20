@@ -1,6 +1,10 @@
 namespace Rbt.Renderer
 
 open System
+#if RBT
+open Rbt.Stdlib
+open Rbt.Stdlib.Trig
+#endif
 #if !FABLE_COMPILER
 open System.Buffers
 open System.Runtime.InteropServices
@@ -89,8 +93,10 @@ module Types =
         let zero : uint32 = 0u
         let inline blend (src: uint32) (dst: uint32) = PixelRaster.blend src dst
 
-#if FABLE_COMPILER
-    type Framebuffer = { W: int; H: int; Px: uint32[] }
+#if FABLE_COMPILER || RBT
+    type Framebuffer =
+        { W: int; H: int; Px: uint32[] }
+        member fb.Pixels = fb.Px
 
     module Framebuffer =
         let create w h (c: Color) =
@@ -102,6 +108,12 @@ module Types =
 
         let tryGetArray (fb: Framebuffer) : uint32[] option =
             Some fb.Px
+
+        let inline pixels (fb: Framebuffer) = fb.Px
+        let inline fill (fb: Framebuffer) start count value = Array.fill fb.Px start count value
+        let inline blit (src: Framebuffer) start (dst: Framebuffer) offset count =
+            Array.blit src.Px start dst.Px offset count
+        let inline snapshot (fb: Framebuffer) = Array.copy fb.Px
 #else
     /// MemoryManager wrapping a native pointer as Memory<'T>.
     #nowarn "9"
@@ -115,7 +127,9 @@ module Types =
         override _.Unpin() = ()
         override _.Dispose(_disposing) = ()
 
-    type Framebuffer = { W: int; H: int; Px: Memory<uint32> }
+    type Framebuffer =
+        { W: int; H: int; Px: Memory<uint32> }
+        member fb.Pixels = fb.Px.Span
 
     module Framebuffer =
         let create w h (c: Color) =
@@ -128,6 +142,12 @@ module Types =
 
         let ofArray (px: uint32[]) (w: int) (h: int) : Framebuffer =
             { W = w; H = h; Px = Memory(px) }
+
+        let inline pixels (fb: Framebuffer) = fb.Px.Span
+        let inline fill (fb: Framebuffer) start count value = fb.Px.Span.Slice(start, count).Fill(value)
+        let inline blit (src: Framebuffer) start (dst: Framebuffer) offset count =
+            src.Px.Span.Slice(start, count).CopyTo(dst.Px.Span.Slice(offset, count))
+        let inline snapshot (fb: Framebuffer) = fb.Px.ToArray()
 
         /// Get the underlying array (only for array-backed framebuffers)
         let tryGetArray (fb: Framebuffer) : uint32[] option =

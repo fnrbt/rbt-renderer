@@ -8,6 +8,11 @@ type ContextState =
       TextFonts: Text.FontData list
       TextSize: float }
 
+module private ContextTransform =
+    let wrap (m: Matrix3x2) cmd =
+        if m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0 && m.DX = 0.0 && m.DY = 0.0 then cmd
+        else Group(m, 1.0, [cmd])
+
 type DrawContext() =
     let cmds = ResizeArray<Cmd>()
     let mutable xform = Matrix3x2.identity
@@ -20,13 +25,6 @@ type DrawContext() =
     let mutable textFonts : Text.FontData list = []
     let mutable textSize : float = 14.0
     let stateStack = System.Collections.Generic.Stack<ContextState>()
-
-    let isIdentity (m: Matrix3x2) =
-        m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0 && m.DX = 0.0 && m.DY = 0.0
-
-    let wrap cmd =
-        if isIdentity xform then cmd
-        else Group(xform, 1.0, [cmd])
 
     member _.Save() =
         stateStack.Push {
@@ -63,28 +61,28 @@ type DrawContext() =
 
     member _.Fill() =
         if path.Count > 0 then
-            cmds.Add(wrap (FillPath(Seq.toList path, fillPaint, fillRule)))
+            cmds.Add(ContextTransform.wrap xform (FillPath(Seq.toList path, fillPaint, fillRule)))
             path.Clear()
 
     member _.Stroke() =
         if path.Count > 0 then
-            cmds.Add(wrap (StrokePath(Seq.toList path, strokeStyle)))
+            cmds.Add(ContextTransform.wrap xform (StrokePath(Seq.toList path, strokeStyle)))
             path.Clear()
 
     member _.FillRect(x, y, w, h) =
         let p = [ MoveTo(vec2 x y); LineTo(vec2 (x+w) y); LineTo(vec2 (x+w) (y+h)); LineTo(vec2 x (y+h)); Close ]
-        cmds.Add(wrap (FillPath(p, fillPaint, fillRule)))
+        cmds.Add(ContextTransform.wrap xform (FillPath(p, fillPaint, fillRule)))
 
     member _.StrokeRect(x, y, w, h) =
         let p = [ MoveTo(vec2 x y); LineTo(vec2 (x+w) y); LineTo(vec2 (x+w) (y+h)); LineTo(vec2 x (y+h)); Close ]
-        cmds.Add(wrap (StrokePath(p, strokeStyle)))
+        cmds.Add(ContextTransform.wrap xform (StrokePath(p, strokeStyle)))
 
     member _.FillCircle(cx, cy, r) =
-        cmds.Add(wrap (Cmd.FillCircle(vec2 cx cy, r * 1.0<px>, match fillPaint with Solid c -> c | _ -> Color.black)))
+        cmds.Add(ContextTransform.wrap xform (Cmd.FillCircle(vec2 cx cy, r * 1.0<px>, match fillPaint with Solid c -> c | _ -> Color.black)))
 
     member _.Clear(c) = cmds.Add(Clear c)
 
-    member _.Emit(cmd) = cmds.Add(wrap cmd)
+    member _.Emit(cmd) = cmds.Add(ContextTransform.wrap xform cmd)
 
     member _.SetFill(paint) = fillPaint <- paint
     member _.SetStrokeStyle(style) = strokeStyle <- style
@@ -100,10 +98,10 @@ type DrawContext() =
         match textFonts with
         | font :: [] ->
             let runs = Text.layout font textSize str
-            cmds.Add(wrap (DrawGlyphs(vec2 x y, runs, fillPaint)))
+            cmds.Add(ContextTransform.wrap xform (DrawGlyphs(vec2 x y, runs, fillPaint)))
         | _ :: _ ->
             let runs = Text.layoutWithFallback textFonts textSize str
-            cmds.Add(wrap (DrawGlyphs(vec2 x y, runs, fillPaint)))
+            cmds.Add(ContextTransform.wrap xform (DrawGlyphs(vec2 x y, runs, fillPaint)))
         | [] -> ()
 
     member _.ToCmds() : Cmd list = Seq.toList cmds

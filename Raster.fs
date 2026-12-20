@@ -1,11 +1,37 @@
 namespace Rbt.Renderer
 
 open System.Collections.Generic
+#if RBT
+open Rbt.Stdlib
+open Rbt.Stdlib.Trig
+#endif
 
 module Raster =
 
     // ── Temp framebuffer pool ──
     // Avoids allocating ~3MB per Group/Clip/Mask/etc. per frame.
+#if RBT
+    // The native compositor renders on its event thread. Arrays expose their full
+    // length to filters, so only reuse a buffer with exactly the requested size.
+    [<RcAttrs.PerProc>]
+    let mutable private fbPool : uint32[] list = []
+
+    let private getTempFb (w: int) (h: int) : Framebuffer =
+        let size = w * h
+        let px =
+            match fbPool with
+            | arr :: rest ->
+                fbPool <- rest
+                if arr.Length = size then
+                    Array.fill arr 0 size 0u
+                    arr
+                else Array.zeroCreate size
+            | [] -> Array.zeroCreate size
+        Framebuffer.ofArray px w h
+
+    let private releaseTempFb (fb: Framebuffer) =
+        fbPool <- fb.Px :: fbPool
+#else
     // THREAD-LOCAL: rendering uses this pool as per-frame scratch, so giving each thread its own
     // pool lets frames render concurrently (parallel encode) without racing on push/pop.
     let private fbPool = new System.Threading.ThreadLocal<Stack<uint32[]>>(fun () -> Stack<uint32[]>())
@@ -29,6 +55,7 @@ module Raster =
         match Framebuffer.tryGetArray fb with
         | Some arr -> fbPool.Value.Push(arr)
         | None -> ()
+#endif
 
     /// Blend two packed BGRA premultiplied pixels (delegates to Pixel.blend)
     let inline blendPx (src: uint32) (dst: uint32) : uint32 = Pixel.blend src dst
@@ -209,14 +236,14 @@ module Raster =
 
     let putPixel (fb: Framebuffer) x y (c: Color) =
         if x >= 0 && x < fb.W && y >= 0 && y < fb.H then
-            let px = fb.Px.Span
+            let px = fb.Pixels
             let i = y * fb.W + x
             px.[i] <- blendPx (Pixel.fromColorPremul c) px.[i]
 
     /// Write a pre-packed premultiplied pixel with bounds check
     let inline putPx (fb: Framebuffer) x y (ppx: uint32) =
         if x >= 0 && x < fb.W && y >= 0 && y < fb.H then
-            let px = fb.Px.Span
+            let px = fb.Pixels
             let i = y * fb.W + x
             px.[i] <- blendPx ppx px.[i]
 
@@ -304,7 +331,7 @@ module Raster =
         let fy = v - float y0
         let clampX x = max 0 (min (src.W - 1) x)
         let clampY y = max 0 (min (src.H - 1) y)
-        let spx = src.Px.Span
+        let spx = src.Pixels
         let c00 = spx.[clampY y0 * src.W + clampX x0]
         let c10 = spx.[clampY y0 * src.W + clampX x1]
         let c01 = spx.[clampY y1 * src.W + clampX x0]
@@ -425,11 +452,11 @@ module Raster =
         if x1 <= x0 || y1 <= y0 then () else
         let premul = Pixel.fromColorPremul c
         let pa = Pixel.a premul
-        let px = fb.Px.Span
+        let px = fb.Pixels
         if pa = 255uy then
             // Opaque: overwrite entire spans
             for y = y0 to y1 - 1 do
-                px.Slice(y * fb.W + x0, x1 - x0).Fill(premul)
+                Framebuffer.fill fb (y * fb.W + x0) (x1 - x0) premul
         elif pa > 0uy then
             // Semi-transparent: blend, but skip per-pixel bounds check + toPremul
             for y = y0 to y1 - 1 do
@@ -457,7 +484,7 @@ module Raster =
                         else sorted.[0].StopColor
                     fillRect fb (rect (float x0) (float y0) (float (x1 - x0)) (float (y1 - y0))) c
                 else
-                    let px = fb.Px.Span
+                    let px = fb.Pixels
                     let invLen2 = 1.0 / len2
                     let stepX = dx * invLen2
                     let p0x = float p0.X
@@ -482,7 +509,7 @@ module Raster =
                         else sorted.[0].StopColor
                     fillRect fb (rect (float x0) (float y0) (float (x1 - x0)) (float (y1 - y0))) c
                 else
-                    let px = fb.Px.Span
+                    let px = fb.Pixels
                     let invR = 1.0 / r
                     let cx = float center.X
                     let cy = float center.Y
@@ -499,7 +526,7 @@ module Raster =
                             elif a > 0uy then
                                 px.[row + pxX] <- blendPx premul px.[row + pxX]
             | _ ->
-                let px = fb.Px.Span
+                let px = fb.Pixels
                 for py = y0 to y1 - 1 do
                     let row = py * fb.W
                     for pxX = x0 to x1 - 1 do
@@ -517,7 +544,7 @@ module Raster =
         let premul = Pixel.fromColorPremul c
         let pa = Pixel.a premul
         if pa = 0uy then () else
-        let px = fb.Px.Span
+        let px = fb.Pixels
         let cr = min cr (min (w / 2.0) (h / 2.0))
         let r2 = cr * cr
         // Use pixel-center test: only process rows where center (row+0.5) is inside [oy, oy+h]
@@ -541,7 +568,7 @@ module Raster =
             if xe > xs then
                 let rowOff = row * fb.W
                 if pa = 255uy then
-                    px.Slice(rowOff + xs, xe - xs).Fill(premul)
+                    Framebuffer.fill fb (rowOff + xs) (xe - xs) premul
                 else
                     for x = xs to xe - 1 do
                         let i = rowOff + x
@@ -553,7 +580,7 @@ module Raster =
         let premul = Pixel.fromColorPremul c
         let pa = Pixel.a premul
         if pa = 0uy then () else
-        let px = fb.Px.Span
+        let px = fb.Pixels
         let maxR = min (w / 2.0) (h / 2.0)
         let rtl = min rtl maxR
         let rtr = min rtr maxR
@@ -589,7 +616,7 @@ module Raster =
             if xe > xs then
                 let rowOff = row * fb.W
                 if pa = 255uy then
-                    px.Slice(rowOff + xs, xe - xs).Fill(premul)
+                    Framebuffer.fill fb (rowOff + xs) (xe - xs) premul
                 else
                     for x = xs to xe - 1 do
                         let i = rowOff + x
@@ -640,7 +667,7 @@ module Raster =
                     if inside then putPixel fb x y c
 
     let clearFb (fb: Framebuffer) (c: Color) =
-        fb.Px.Span.Fill(Pixel.fromColorPremul c)
+        Framebuffer.fill fb 0 fb.Px.Length (Pixel.fromColorPremul c)
 
     // ── Bezier flattening ──
 
@@ -820,6 +847,20 @@ module Raster =
 
     // ── Scanline fill (even-odd rule) ──
 
+    let private sortXs (xs: ResizeArray<float>) =
+#if RBT
+        ResizeArray.sortInPlaceBy id xs
+#else
+        xs.Sort()
+#endif
+
+    let private sortCrossings (crossings: ResizeArray<float * int>) =
+#if RBT
+        ResizeArray.sortInPlaceBy fst crossings
+#else
+        crossings.Sort(fun (a, _) (b, _) -> compare a b)
+#endif
+
     let scanlineFill (fb: Framebuffer) (contours: (float * float) list list) (c: Color) (fillRule: FillRule) =
         let mutable minY = fb.H
         let mutable maxY = 0
@@ -846,7 +887,7 @@ module Raster =
                             if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
                                 let t = (scanY - y0) / (y1 - y0)
                                 xs.Add(x0 + t * (x1 - x0))
-                xs.Sort()
+                sortXs xs
                 let mutable i = 0
                 while i + 1 < xs.Count do
                     let xStart = max 0 (int (ceil xs.[i]))
@@ -871,7 +912,7 @@ module Raster =
                                 let xHit = x0 + t * (x1 - x0)
                                 let dir = if y0 < y1 then 1 else -1
                                 crossings.Add(xHit, dir)
-                crossings.Sort(fun (a, _) (b, _) -> compare a b)
+                sortCrossings crossings
                 let mutable winding = 0
                 let mutable i = 0
                 while i < crossings.Count do
@@ -923,7 +964,7 @@ module Raster =
                                 if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
                                     let t = (scanY - y0) / (y1 - y0)
                                     xs.Add(x0 + t * (x1 - x0))
-                    xs.Sort()
+                    sortXs xs
                     let mutable i = 0
                     while i + 1 < xs.Count do
                         let xStart = max 0 (int (ceil xs.[i]))
@@ -949,7 +990,7 @@ module Raster =
                                     let xHit = x0 + t * (x1 - x0)
                                     let dir = if y0 < y1 then 1 else -1
                                     crossings.Add(xHit, dir)
-                    crossings.Sort(fun (a, _) (b, _) -> compare a b)
+                    sortCrossings crossings
                     let mutable winding = 0
                     let mutable i = 0
                     while i < crossings.Count do
@@ -999,7 +1040,7 @@ module Raster =
                             if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
                                 let t = (scanY - y0) / (y1 - y0)
                                 xs.Add(x0 + t * (x1 - x0))
-                xs.Sort()
+                sortXs xs
                 let mutable i = 0
                 while i + 1 < xs.Count do
                     let xStart = max 0 (int (ceil xs.[i]))
@@ -1024,7 +1065,7 @@ module Raster =
                                 let xHit = x0 + t * (x1 - x0)
                                 let dir = if y0 < y1 then 1 else -1
                                 crossings.Add(xHit, dir)
-                crossings.Sort(fun (a, _) (b, _) -> compare a b)
+                sortCrossings crossings
                 let mutable winding = 0
                 let mutable i = 0
                 while i < crossings.Count do
@@ -1095,7 +1136,7 @@ module Raster =
                                 let t = (scanY - y0) / (y1 - y0)
                                 xs.Add(x0 + t * (x1 - x0))
                             pts <- pts.Tail
-                    xs.Sort()
+                    sortXs xs
                     let mutable j = 0
                     while j + 1 < xs.Count do
                         addSpanCoverage coverage fb.W xs.[j] xs.[j + 1]
@@ -1123,7 +1164,7 @@ module Raster =
                                 let dir = if y0 < y1 then 1 else -1
                                 crossings.Add(xHit, dir)
                             pts <- pts.Tail
-                    crossings.Sort(fun (a, _) (b, _) -> compare a b)
+                    sortCrossings crossings
                     let mutable winding = 0
                     let mutable j = 0
                     while j < crossings.Count do
@@ -1180,7 +1221,7 @@ module Raster =
                                     let t = (scanY - y0) / (y1 - y0)
                                     xs.Add(x0 + t * (x1 - x0))
                                 pts <- pts.Tail
-                        xs.Sort()
+                        sortXs xs
                         let mutable j = 0
                         while j + 1 < xs.Count do
                             addSpanCoverage coverage fb.W xs.[j] xs.[j + 1]
@@ -1209,7 +1250,7 @@ module Raster =
                                     let dir = if y0 < y1 then 1 else -1
                                     crossings.Add(xHit, dir)
                                 pts <- pts.Tail
-                        crossings.Sort(fun (a, _) (b, _) -> compare a b)
+                        sortCrossings crossings
                         let mutable winding = 0
                         let mutable j = 0
                         while j < crossings.Count do
@@ -1264,7 +1305,7 @@ module Raster =
                                 let t = (scanY - y0) / (y1 - y0)
                                 xs.Add(x0 + t * (x1 - x0))
                             pts <- pts.Tail
-                    xs.Sort()
+                    sortXs xs
                     let mutable j = 0
                     while j + 1 < xs.Count do
                         addSpanCoverage coverage w xs.[j] xs.[j + 1]
@@ -1290,7 +1331,7 @@ module Raster =
                                 let dir = if y0 < y1 then 1 else -1
                                 crossings.Add(xHit, dir)
                             pts <- pts.Tail
-                    crossings.Sort(fun (a, _) (b, _) -> compare a b)
+                    sortCrossings crossings
                     let mutable winding = 0
                     let mutable j = 0
                     while j < crossings.Count do
@@ -1332,6 +1373,47 @@ module Raster =
           BearingY = bmp.BearingY
           ByteSize = bmp.ByteSize }
 
+    let isPureTranslation (m: Matrix3x2) =
+        m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0
+
+#if RBT
+    // Bitmap faces have integral grid positions, independent of the AA setting.
+    // A direct-mapped cache bounds memory and makes replacement constant-time.
+    [<RcAttrs.PerProc>]
+    let mutable private glyphCache : (GlyphBitmapKey * GlyphBitmap) option[] option = None
+
+    let clearGlyphBitmapCache () = glyphCache <- None
+
+    /// Scratch pixels and scaled glyphs are local to the current compositor.
+    /// Drop them before copying the process heap; both caches repopulate on use.
+    let withoutDesktop (spawn: unit -> 'T) =
+        fbPool <- []
+        clearGlyphBitmapCache ()
+        spawn ()
+
+    let rasterizeGlyphBitmap (font: Text.FontData) glyphId ppem (_subX: int) (_subY: int) (_aaSamples: int) =
+        Text.tryGlyphBitmap font glyphId ppem |> Option.map fromTextBitmapGlyph
+
+    let getCachedGlyphBitmap (font: Text.FontData) glyphId ppem subX subY aaSamples =
+        let glyphSlots =
+            match glyphCache with
+            | Some slots -> slots
+            | None ->
+                let slots = Array.create 512 None
+                glyphCache <- Some slots
+                slots
+        let fontId = Text.fontId font
+        let slot = (fontId * 31 + ppem * 127 + glyphId) &&& (glyphSlots.Length - 1)
+        match glyphSlots.[slot] with
+        | Some (key, bmp) when key.FontHash = fontId && key.GlyphId = glyphId && key.Ppem = ppem -> Some bmp
+        | _ ->
+            match rasterizeGlyphBitmap font glyphId ppem subX subY aaSamples with
+            | None -> None
+            | Some bmp ->
+                let key = { FontHash = fontId; GlyphId = glyphId; Ppem = ppem; SubX = 0; SubY = 0; AaSamples = 0 }
+                glyphSlots.[slot] <- Some (key, bmp)
+                Some bmp
+#else
     let private glyphBitmapCache = Dictionary<GlyphBitmapKey, GlyphBitmap>()
     let mutable private glyphCacheTotalBytes = 0
     let private glyphCacheBudget = 4 * 1024 * 1024 // 4 MB
@@ -1339,9 +1421,6 @@ module Raster =
     // thread (event loop + test-control/screenshot), and a bare Dictionary
     // corrupts under concurrent read+insert.
     let private glyphCacheLock = obj ()
-
-    let isPureTranslation (m: Matrix3x2) =
-        m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0
 
     let rasterizeGlyphBitmap (font: Text.FontData) (glyphId: int) (ppem: int) (subX: int) (subY: int) (aaSamples: int) : GlyphBitmap option =
         match Text.tryGlyphBitmap font glyphId ppem with
@@ -1407,6 +1486,12 @@ module Raster =
                     glyphCacheTotalBytes <- glyphCacheTotalBytes + bmp.ByteSize)
                 Some bmp
 
+    let clearGlyphBitmapCache () =
+        lock glyphCacheLock (fun () ->
+            glyphBitmapCache.Clear()
+            glyphCacheTotalBytes <- 0)
+#endif
+
     let blitGlyphSolid (fb: Framebuffer) (bmp: GlyphBitmap) (dstX: int) (dstY: int) (color: Color) =
         for row = 0 to bmp.H - 1 do
             let py = dstY + bmp.BearingY + row
@@ -1451,11 +1536,6 @@ module Raster =
                             | _ -> samplePaintAt paint px py
                         let ca = int c.A * int a / 255
                         putPixel fb px py { c with A = byte ca }
-
-    let clearGlyphBitmapCache () =
-        lock glyphCacheLock (fun () ->
-            glyphBitmapCache.Clear()
-            glyphCacheTotalBytes <- 0)
 
     // ── Dash polyline ──
 
@@ -1933,7 +2013,7 @@ module Raster =
         filters |> List.fold (fun acc f -> applyFilter w h acc f) px
 
     let private tryAlphaBounds (fb: Framebuffer) =
-        let px = fb.Px.Span
+        let px = fb.Pixels
         let mutable minX = fb.W
         let mutable minY = fb.H
         let mutable maxX = -1
@@ -1965,7 +2045,7 @@ module Raster =
         if requiresFullFrame then None else Some expansion
 
     let private compositeFilteredLayer (fb: Framebuffer) (filters: Filter list) (tmp: Framebuffer) =
-        let fpx = fb.Px.Span
+        let fpx = fb.Pixels
         match filterExpansion filters, tryAlphaBounds tmp with
         | Some pad, Some (minX, minY, maxX, maxY) ->
             let x0 = max 0 (minX - pad)
@@ -1976,9 +2056,9 @@ module Raster =
             let ch = y1 - y0 + 1
             if cw > 0 && ch > 0 then
                 let crop = Array.zeroCreate<uint32> (cw * ch)
-                let tpx = tmp.Px.Span
+                let target = Framebuffer.ofArray crop cw ch
                 for y = 0 to ch - 1 do
-                    tpx.Slice((y0 + y) * tmp.W + x0, cw).CopyTo(System.Span(crop, y * cw, cw))
+                    Framebuffer.blit tmp ((y0 + y) * tmp.W + x0) target (y * cw) cw
                 let filtered = applyFilters cw ch filters crop
                 for y = 0 to ch - 1 do
                     let srcRow = y * cw
@@ -1989,7 +2069,7 @@ module Raster =
                             fpx.[dstRow + x] <- blendPx sc fpx.[dstRow + x]
         | None, _
         | _, Some _ ->
-            let filtered = applyFilters fb.W fb.H filters (tmp.Px.ToArray())
+            let filtered = applyFilters fb.W fb.H filters (Framebuffer.snapshot tmp)
             for i = 0 to fb.Px.Length - 1 do
                 let sc = filtered.[i]
                 if Pixel.a sc > 0uy then
@@ -2162,7 +2242,7 @@ module Raster =
     let nearestSample (src: Framebuffer) (u: float) (v: float) : uint32 =
         let x = int (round u) |> max 0 |> min (src.W - 1)
         let y = int (round v) |> max 0 |> min (src.H - 1)
-        src.Px.Span.[y * src.W + x]
+        src.Pixels.[y * src.W + x]
 
     let inline private clampIndex (maxIndex: int) (value: int) =
         if value < 0 then 0
@@ -2240,6 +2320,24 @@ module Raster =
                       for i = 1 to poly.Length - 1 do
                           yield LineTo (vec2 (fst poly.[i]) (snd poly.[i]))
                       yield Close ]
+            let polygonAroundCentroid (points: ResizeArray<float * float>) =
+                if points.Count < 3 then []
+                else
+                    let mutable sx = 0.0
+                    let mutable sy = 0.0
+                    for i = 0 to points.Count - 1 do
+                        let x, y = points.[i]
+                        sx <- sx + x
+                        sy <- sy + y
+                    let cx = sx / float points.Count
+                    let cy = sy / float points.Count
+                    let angle (x, y) = atan2 (y - cy) (x - cx)
+#if RBT
+                    ResizeArray.sortInPlaceBy angle points
+                    toSegs (points.ToArray())
+#else
+                    points |> Seq.sortBy angle |> Array.ofSeq |> toSegs
+#endif
             let aInB = pointInPolygon polyA.[0] polyB
             let bInA = pointInPolygon polyB.[0] polyA
             match op with
@@ -2252,10 +2350,6 @@ module Raster =
                 elif bInA then toSegs polyB
                 else
                     // Clip: collect segments of A inside B and B inside A
-                    let result = ResizeArray<PathSeg>()
-                    // Simplified: intersect by collecting crossings
-                    let ptsA = polyA
-                    let ptsB = polyB
                     let crossings = ResizeArray<float * float>()
                     for i = 0 to polyA.Length - 1 do
                         let a0 = polyA.[i]
@@ -2274,13 +2368,8 @@ module Raster =
                         for pt in polyB do
                             if pointInPolygon pt polyA then insidePts.Add(pt)
                         for pt in crossings do insidePts.Add(pt)
-                        if insidePts.Count >= 3 then
-                            // Sort by angle from centroid
-                            let cx = insidePts |> Seq.averageBy fst
-                            let cy = insidePts |> Seq.averageBy snd
-                            let sorted = insidePts |> Seq.sortBy (fun (x, y) -> atan2 (y - cy) (x - cx)) |> Array.ofSeq
-                            result.AddRange(toSegs sorted)
-                    Seq.toList result
+                        polygonAroundCentroid insidePts
+                    else []
             | BoolDifference ->
                 if bInA then
                     // B is fully inside A: A outline + reversed B outline (creates hole with EvenOdd)
@@ -2290,11 +2379,9 @@ module Raster =
                     [] // A entirely inside B, difference is empty
                 else
                     // Partial overlap
-                    let result = ResizeArray<PathSeg>()
                     let insidePts = ResizeArray<float * float>()
                     for pt in polyA do
                         if not (pointInPolygon pt polyB) then insidePts.Add(pt)
-                    let crossings = ResizeArray<float * float>()
                     for i = 0 to polyA.Length - 1 do
                         let a0 = polyA.[i]
                         let a1 = polyA.[(i + 1) % polyA.Length]
@@ -2302,15 +2389,9 @@ module Raster =
                             let b0 = polyB.[j]
                             let b1 = polyB.[(j + 1) % polyB.Length]
                             match segmentIntersect a0 a1 b0 b1 with
-                            | Some (x, y, _, _) -> crossings.Add(x, y)
+                            | Some (x, y, _, _) -> insidePts.Add(x, y)
                             | None -> ()
-                    for pt in crossings do insidePts.Add(pt)
-                    if insidePts.Count >= 3 then
-                        let cx = insidePts |> Seq.averageBy fst
-                        let cy = insidePts |> Seq.averageBy snd
-                        let sorted = insidePts |> Seq.sortBy (fun (x, y) -> atan2 (y - cy) (x - cx)) |> Array.ofSeq
-                        result.AddRange(toSegs sorted)
-                    Seq.toList result
+                    polygonAroundCentroid insidePts
             | BoolXor ->
                 // XOR: both outlines with EvenOdd fill
                 (toSegs polyA) @ (toSegs polyB)
@@ -2418,11 +2499,11 @@ module Raster =
                                         (backdrop: Framebuffer) (candidate: Framebuffer)
                                         (source: Framebuffer) (shape: Framebuffer option)
                                         (isolated: bool) =
-        let gp = group.Px.Span
-        let ap = alpha.Px.Span
-        let bp = backdrop.Px.Span
-        let cp = candidate.Px.Span
-        let sp = source.Px.Span
+        let gp = group.Pixels
+        let ap = alpha.Pixels
+        let bp = backdrop.Pixels
+        let cp = candidate.Pixels
+        let sp = source.Pixels
         for i = 0 to group.Px.Length - 1 do
             let sa = int (Pixel.a sp.[i])
             let oldA = int (Pixel.a ap.[i])
@@ -2431,7 +2512,7 @@ module Raster =
                 gp.[i] <- cp.[i]
                 ap.[i] <- uint32 (sa + (oldA * (255 - sa) + 127) / 255) <<< 24
             | Some shapeFb ->
-                let inv = 255 - int (Pixel.a shapeFb.Px.Span.[i])
+                let inv = 255 - int (Pixel.a shapeFb.Pixels.[i])
                 let old = gp.[i]
                 let basePx = if isolated then 0u else bp.[i]
                 let result = cp.[i]
@@ -2448,10 +2529,10 @@ module Raster =
     let accumulateTransparencyObject (group: Framebuffer) (alpha: Framebuffer)
                                      (backdrop: Framebuffer) (source: Framebuffer)
                                      (shape: Framebuffer option) (isolated: bool) (mode: BlendMode) =
-        let gp = group.Px.Span
-        let ap = alpha.Px.Span
-        let bp = backdrop.Px.Span
-        let sp = source.Px.Span
+        let gp = group.Pixels
+        let ap = alpha.Pixels
+        let bp = backdrop.Pixels
+        let sp = source.Pixels
         for i = 0 to group.Px.Length - 1 do
             let src = sp.[i]
             let sa = int (Pixel.a src)
@@ -2462,7 +2543,7 @@ module Raster =
                 let newA = sa + (oldA * (255 - sa) + 127) / 255
                 ap.[i] <- uint32 newA <<< 24
             | Some shapeFb ->
-                let sh = int (Pixel.a shapeFb.Px.Span.[i])
+                let sh = int (Pixel.a shapeFb.Pixels.[i])
                 let inv = 255 - sh
                 let old = gp.[i]
                 let basePx = if isolated then 0u else bp.[i]
@@ -2501,10 +2582,10 @@ module Raster =
                                 (alpha: Framebuffer) (mask: Framebuffer option)
                                 (isolated: bool) (opacity: float) (mode: BlendMode)
                                 (conversion: ColorSpaceConversion option) (groupBackdrop: Framebuffer) =
-        let dp = destination.Px.Span
-        let gp = group.Px.Span
-        let ap = alpha.Px.Span
-        let bp = groupBackdrop.Px.Span
+        let dp = destination.Pixels
+        let gp = group.Pixels
+        let ap = alpha.Pixels
+        let bp = groupBackdrop.Pixels
         for i = 0 to destination.Px.Length - 1 do
             let a = int (Pixel.a ap.[i])
             if a > 0 then
@@ -2526,10 +2607,91 @@ module Raster =
                     | None -> source
                 let maskAlpha =
                     match mask with
-                    | Some maskFb -> float (Pixel.a maskFb.Px.Span.[i]) / 255.0
+                    | Some maskFb -> float (Pixel.a maskFb.Pixels.[i]) / 255.0
                     | None -> 1.0
                 let sc = applyOpacity source (opacity * maskAlpha)
                 if Pixel.a sc > 0uy then dp.[i] <- blendWithMode mode sc backdrop
+
+    let private drawGlyphs (fb: Framebuffer) (m: Matrix3x2) aaSamples (origin: Vec2) (runs: Text.GlyphRun list) paint =
+        let ox, oy = float origin.X, float origin.Y
+        let paint' = transformPaint m paint
+        let cacheSamples = if aaSamples > 0 then aaSamples else 4
+        for run in runs do
+            let ppem = int (round run.FontSize)
+            // Outline cache keys have integral ppem; do not round a fractional
+            // outline size or its ink no longer matches layout.
+            let exactBitmapSize =
+#if RBT
+                true
+#else
+                match run.Font.Face with
+                | Text.BitmapFace _ -> true
+                | Text.OutlineFace _ -> run.FontSize = float ppem
+#endif
+            let useBitmapCache = isPureTranslation m && exactBitmapSize && ppem >= 1 && ppem <= 128
+            for g in run.Glyphs do
+                if useBitmapCache then
+                    let wx = ox + g.X + m.DX
+                    let wy = oy + g.Y + m.DY
+                    let dstX = int (floor wx)
+                    let dstY = int (floor wy)
+                    let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
+                    let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
+                    match getCachedGlyphBitmap run.Font g.GlyphId ppem subX subY cacheSamples with
+                    | Some bmp ->
+                        match paint' with
+                        | Solid c -> blitGlyphSolid fb bmp dstX dstY c
+                        | _ -> blitGlyphPaint fb bmp dstX dstY paint'
+                    | None -> ()
+                else
+                    match Text.tryGlyphBitmap run.Font g.GlyphId ppem with
+                    | Some bmp ->
+                        blitGlyphTransformed fb (fromTextBitmapGlyph bmp) (ox + g.X) (oy + g.Y) m paint'
+#if RBT
+                    | None -> ()
+#else
+                    | None ->
+                        let outline = Text.glyphOutline run.Font g.GlyphId
+                        if not outline.IsEmpty then
+                            let s = run.FontSize / Text.unitsPerEm run.Font
+                            let segs = outline |> List.map (Text.translatePathSeg (ox + g.X) (oy + g.Y) s >> transformPathSeg m)
+                            let contours = flattenPath segs
+                            let aa = aaSamples > 0 || (isPureTranslation m && not exactBitmapSize)
+                            match paint' with
+                            | Solid c when aa -> scanlineFillAA fb contours c cacheSamples NonZero
+                            | Solid c -> scanlineFill fb contours c NonZero
+                            | _ when aa -> scanlineFillPaintAA fb contours paint' cacheSamples NonZero
+                            | _ -> scanlineFillPaint fb contours paint' NonZero
+#endif
+
+#if RBT
+    // The GL vertex shader passes the untransformed position through to the
+    // fragment shader. Recover that same position at each covered pixel centre.
+    let private shaderFill (fb: Framebuffer) (m: Matrix3x2) (r: Rect) (shader: Gpu.vec2 -> Gpu.vec4) =
+        if abs (m.M11 * m.M22 - m.M12 * m.M21) >= 1e-10 then
+            let a, b, c, d = transformRect m r
+            let x0 = max 0 (int (floor (float (min (min a.X b.X) (min c.X d.X)))))
+            let y0 = max 0 (int (floor (float (min (min a.Y b.Y) (min c.Y d.Y)))))
+            let x1 = min fb.W (int (ceil (float (max (max a.X b.X) (max c.X d.X)))))
+            let y1 = min fb.H (int (ceil (float (max (max a.Y b.Y) (max c.Y d.Y)))))
+            let inverse = Matrix3x2.inverse m
+            let left, top = float r.Pos.X, float r.Pos.Y
+            let right, bottom = left + float r.Size.X, top + float r.Size.Y
+            let inline channel v = byte (max 0.0f (min 1.0f v) * 255.0f + 0.5f)
+            for y = y0 to y1 - 1 do
+                let py = float y + 0.5
+                let ux = inverse.M21 * py + inverse.DX
+                let vy = inverse.M22 * py + inverse.DY
+                for x = x0 to x1 - 1 do
+                    let px = float x + 0.5
+                    let u = inverse.M11 * px + ux
+                    let v = inverse.M12 * px + vy
+                    if u >= left && u < right && v >= top && v < bottom then
+                        let p = shader (Gpu.mkVec2 (float32 u) (float32 v))
+                        let src = Pixel.pack (channel p.z) (channel p.y) (channel p.x) (channel p.w)
+                        let i = y * fb.W + x
+                        fb.Px.[i] <- blendPx src fb.Px.[i]
+#endif
 
     let rec dispatchWithTransform (fb: Framebuffer) (m: Matrix3x2) (cmd: Cmd) =
         let isIdentity (m: Matrix3x2) =
@@ -2632,8 +2794,8 @@ module Raster =
                 let inv = Matrix3x2.inverse m
                 let sx, sy = float srcRect.Pos.X, float srcRect.Pos.Y
                 let sw, sh = float srcRect.Size.X, float srcRect.Size.Y
-                let spx = src.Px.Span
-                let dpx = fb.Px.Span
+                let spx = src.Pixels
+                let dpx = fb.Pixels
                 for y = y0 to y1 - 1 do
                     for x = x0 to x1 - 1 do
                         let p = Matrix3x2.transformVec2 inv (vec2 (float x + 0.5) (float y + 0.5))
@@ -2690,14 +2852,14 @@ module Raster =
                         |> List.map (translatePathSeg (float -cropX0) (float -cropY0))
                         |> flattenPath
                     scanlineFill tmp shadowContours color EvenOdd
-                    let blurred = boxBlur (tmp.Px.ToArray()) cropW cropH blurRadius
+                    let blurred = boxBlur (Framebuffer.snapshot tmp) cropW cropH blurRadius
                     releaseTempFb tmp
                     let origContours =
                         origPath
                         |> List.map (translatePathSeg (float -cropX0) (float -cropY0))
                         |> flattenPath
                     let mask = buildClipMask cropW cropH origContours EvenOdd
-                    let fpx = fb.Px.Span
+                    let fpx = fb.Pixels
                     for y = 0 to cropH - 1 do
                         let srcRow = y * cropW
                         let dstRow = (cropY0 + y) * fb.W + cropX0
@@ -2810,16 +2972,16 @@ module Raster =
                                     depth < third || depth > (sw - third)
                                 | NoBorder -> false
                             if drawPixel then
-                                let fpx = fb.Px.Span
+                                let fpx = fb.Pixels
                                 fpx.[i] <- blendPx (Pixel.fromColorPremul side.Color) fpx.[i]
         | BackdropFilter (clipPath, fillRule, filters, cmds) ->
             let clipPath' = clipPath |> List.map (transformPathSeg m)
             let contours = flattenPath clipPath'
             let mask = buildClipMask fb.W fb.H contours fillRule
             // Apply filters to a copy of current FB within the clipped region
-            let snapshot : uint32[] = fb.Px.ToArray()
+            let snapshot : uint32[] = Framebuffer.snapshot fb
             let filtered = applyFilters fb.W fb.H filters snapshot
-            let fpx = fb.Px.Span
+            let fpx = fb.Pixels
             for i = 0 to fb.Px.Length - 1 do
                 if mask.[i] > 0uy then
                     fpx.[i] <- filtered.[i]
@@ -2855,10 +3017,10 @@ module Raster =
                         let isx = int (floor sx)
                         let isy = int (floor sy)
                         if isx >= 0 && isx < fb.W && isy >= 0 && isy < fb.H then
-                            let sc = tmp.Px.Span.[isy * fb.W + isx]
+                            let sc = tmp.Pixels.[isy * fb.W + isx]
                             if Pixel.a sc > 0uy then
                                 let sc' = if opacity < 1.0 then applyOpacity sc opacity else sc
-                                let fpx = fb.Px.Span
+                                let fpx = fb.Pixels
                                 let i = py * fb.W + px
                                 fpx.[i] <- blendPx sc' fpx.[i]
             releaseTempFb tmp
@@ -2873,8 +3035,8 @@ module Raster =
             let dp = Matrix3x2.transformVec2 m dstPos
             let dx = int (float dp.X)
             let dy = int (float dp.Y)
-            let spx = src.Px.Span
-            let fpx = fb.Px.Span
+            let spx = src.Pixels
+            let fpx = fb.Pixels
             for sy = 0 to src.H - 1 do
                 let ty = dy + sy
                 if ty >= 0 && ty < fb.H then
@@ -2902,8 +3064,8 @@ module Raster =
             else
                 let tmp = getTempFb fb.W fb.H
                 cmds |> List.iter (dispatchWithTransform tmp combined)
-                let tpx = tmp.Px.Span
-                let fpx = fb.Px.Span
+                let tpx = tmp.Pixels
+                let fpx = fb.Pixels
                 for i = 0 to tmp.Px.Length - 1 do
                     let sc = applyOpacity tpx.[i] opacity
                     if Pixel.a sc > 0uy then
@@ -2927,11 +3089,11 @@ module Raster =
                 if cw' > 0 && ch' > 0 then
                     let tmp = getTempFb cw' ch'
                     for y = 0 to ch' - 1 do
-                        fb.Px.Span.Slice((cy' + y) * fb.W + cx', cw').CopyTo(tmp.Px.Span.Slice(y * cw', cw'))
+                        Framebuffer.blit fb ((cy' + y) * fb.W + cx') tmp (y * cw') cw'
                     let m' = { m with DX = m.DX - float cx'; DY = m.DY - float cy' }
                     cmds |> List.iter (dispatchWithTransform tmp m')
-                    let tpx = tmp.Px.Span
-                    let fpx = fb.Px.Span
+                    let tpx = tmp.Pixels
+                    let fpx = fb.Pixels
                     for dy = 0 to ch' - 1 do
                         let frow = (cy' + dy) * fb.W + cx'
                         let trow = dy * cw'
@@ -2942,10 +3104,10 @@ module Raster =
                 let contours = flattenPath clipSegs'
                 let mask = buildClipMask fb.W fb.H contours fillRule
                 let tmp = getTempFb fb.W fb.H
-                fb.Px.Span.CopyTo(tmp.Px.Span)
+                Framebuffer.blit fb 0 tmp 0 fb.Px.Length
                 cmds |> List.iter (dispatchWithTransform tmp m)
-                let tpx = tmp.Px.Span
-                let fpx = fb.Px.Span
+                let tpx = tmp.Pixels
+                let fpx = fb.Pixels
                 for i = 0 to fb.Px.Length - 1 do
                     if mask.[i] > 0uy then
                         fpx.[i] <- tpx.[i]
@@ -2960,9 +3122,9 @@ module Raster =
             maskCmds |> List.iter (dispatchWithTransform maskFb m)
             let tmp = getTempFb fb.W fb.H
             cmds |> List.iter (dispatchWithTransform tmp m)
-            let tpx = tmp.Px.Span
-            let mpx = maskFb.Px.Span
-            let fpx = fb.Px.Span
+            let tpx = tmp.Pixels
+            let mpx = maskFb.Pixels
+            let fpx = fb.Pixels
             for i = 0 to fb.Px.Length - 1 do
                 let sc = tpx.[i]
                 let maskAlpha = float (Pixel.a mpx.[i]) / 255.0
@@ -2987,8 +3149,8 @@ module Raster =
         | SaveRestore cmds ->
             let tmp = getTempFb fb.W fb.H
             cmds |> List.iter (dispatchWithTransform tmp m)
-            let tpx = tmp.Px.Span
-            let fpx = fb.Px.Span
+            let tpx = tmp.Pixels
+            let fpx = fb.Pixels
             for i = 0 to fb.Px.Length - 1 do
                 let sc = tpx.[i]
                 if Pixel.a sc > 0uy then
@@ -2997,8 +3159,8 @@ module Raster =
         | Blend (mode, cmds) ->
             let tmp = getTempFb fb.W fb.H
             cmds |> List.iter (dispatchWithTransform tmp m)
-            let tpx = tmp.Px.Span
-            let fpx = fb.Px.Span
+            let tpx = tmp.Pixels
+            let fpx = fb.Pixels
             for i = 0 to fb.Px.Length - 1 do
                 let sc = tpx.[i]
                 if Pixel.a sc > 0uy then
@@ -3007,59 +3169,21 @@ module Raster =
         | AntiAlias (samples, cmds) ->
             let tmp = getTempFb fb.W fb.H
             cmds |> List.iter (dispatchWithTransformAA tmp m samples)
-            let tpx = tmp.Px.Span
-            let fpx = fb.Px.Span
+            let tpx = tmp.Pixels
+            let fpx = fb.Pixels
             for i = 0 to fb.Px.Length - 1 do
                 let sc = tpx.[i]
                 if Pixel.a sc > 0uy then
                     fpx.[i] <- blendPx sc fpx.[i]
             releaseTempFb tmp
-        | DrawGlyphs (origin, runs, paint) ->
-            let ox, oy = float origin.X, float origin.Y
-            let paint' = transformPaint m paint
-            for run in runs do
-                let s = run.FontSize / Text.unitsPerEm run.Font
-                let ppem = int (round run.FontSize)
-                // Outline bitmap cache keys have integral ppem; do not round a
-                // fractional outline size or its ink no longer matches layout.
-                let exactBitmapSize =
-                    match run.Font.Face with
-                    | Text.BitmapFace _ -> true
-                    | Text.OutlineFace _ -> run.FontSize = float ppem
-                let useBitmapCache = isPureTranslation m && exactBitmapSize && ppem >= 1 && ppem <= 128
-                for g in run.Glyphs do
-                    if useBitmapCache then
-                        let wx = ox + g.X + m.DX
-                        let wy = oy + g.Y + m.DY
-                        let dstX = int (floor wx)
-                        let dstY = int (floor wy)
-                        let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
-                        let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
-                        match getCachedGlyphBitmap run.Font g.GlyphId ppem subX subY 4 with
-                        | Some bmp ->
-                            match paint' with
-                            | Solid c -> blitGlyphSolid fb bmp dstX dstY c
-                            | _ -> blitGlyphPaint fb bmp dstX dstY paint'
-                        | None -> ()
-                    else
-                        match Text.tryGlyphBitmap run.Font g.GlyphId ppem with
-                        | Some bmp ->
-                            blitGlyphTransformed fb (fromTextBitmapGlyph bmp) (ox + g.X) (oy + g.Y) m paint'
-                        | None ->
-                            let outline = Text.glyphOutline run.Font g.GlyphId
-                            if not outline.IsEmpty then
-                                let segs' = outline |> List.map (Text.translatePathSeg (ox + g.X) (oy + g.Y) s >> transformPathSeg m)
-                                let contours = flattenPath segs'
-                                match paint' with
-                                | Solid c when isPureTranslation m && not exactBitmapSize ->
-                                    scanlineFillAA fb contours c 4 NonZero
-                                | Solid c -> scanlineFill fb contours c NonZero
-                                | _ when isPureTranslation m && not exactBitmapSize ->
-                                    scanlineFillPaintAA fb contours paint' 4 NonZero
-                                | _ -> scanlineFillPaint fb contours paint' NonZero
+        | DrawGlyphs (origin, runs, paint) -> drawGlyphs fb m 0 origin runs paint
+#if RBT
+        | ShaderFill (r, shader) -> shaderFill fb m r shader
+#else
         | RetainedGlesLayer (bounds, layer) ->
             layer.SoftwareFallback bounds |> List.iter (dispatchWithTransform fb m)
         | ShaderFill _ -> ()
+#endif
 
     and dispatchWithTransformAA (fb: Framebuffer) (m: Matrix3x2) (aaSamples: int) (cmd: Cmd) =
         if aaSamples <= 0 then
@@ -3153,11 +3277,11 @@ module Raster =
                     if cw' > 0 && ch' > 0 then
                         let tmp = getTempFb cw' ch'
                         for y = 0 to ch' - 1 do
-                            fb.Px.Span.Slice((cy' + y) * fb.W + cx', cw').CopyTo(tmp.Px.Span.Slice(y * cw', cw'))
+                            Framebuffer.blit fb ((cy' + y) * fb.W + cx') tmp (y * cw') cw'
                         let m' = { m with DX = m.DX - float cx'; DY = m.DY - float cy' }
                         cmds |> List.iter (dispatchWithTransformAA tmp m' aaSamples)
-                        let tpx = tmp.Px.Span
-                        let fpx = fb.Px.Span
+                        let tpx = tmp.Pixels
+                        let fpx = fb.Pixels
                         for dy = 0 to ch' - 1 do
                             let frow = (cy' + dy) * fb.W + cx'
                             let trow = dy * cw'
@@ -3168,10 +3292,10 @@ module Raster =
                     let contours = flattenPath clipSegs'
                     let mask = buildClipMaskAA fb.W fb.H contours aaSamples fillRule
                     let tmp = getTempFb fb.W fb.H
-                    fb.Px.Span.CopyTo(tmp.Px.Span)
+                    Framebuffer.blit fb 0 tmp 0 fb.Px.Length
                     cmds |> List.iter (dispatchWithTransformAA tmp m aaSamples)
-                    let tpx = tmp.Px.Span
-                    let fpx = fb.Px.Span
+                    let tpx = tmp.Pixels
+                    let fpx = fb.Pixels
                     for i = 0 to fb.Px.Length - 1 do
                         if mask.[i] > 0uy then
                             let coverage = int mask.[i]
@@ -3187,8 +3311,8 @@ module Raster =
                 else
                     let tmp = getTempFb fb.W fb.H
                     cmds |> List.iter (dispatchWithTransformAA tmp combined aaSamples)
-                    let tpx = tmp.Px.Span
-                    let fpx = fb.Px.Span
+                    let tpx = tmp.Pixels
+                    let fpx = fb.Pixels
                     for i = 0 to tmp.Px.Length - 1 do
                         let sc = applyOpacity tpx.[i] opacity
                         if Pixel.a sc > 0uy then
@@ -3211,9 +3335,9 @@ module Raster =
                 maskCmds |> List.iter (dispatchWithTransformAA maskFb m aaSamples)
                 let tmp = getTempFb fb.W fb.H
                 cmds |> List.iter (dispatchWithTransformAA tmp m aaSamples)
-                let tpx = tmp.Px.Span
-                let mpx = maskFb.Px.Span
-                let fpx = fb.Px.Span
+                let tpx = tmp.Pixels
+                let mpx = maskFb.Pixels
+                let fpx = fb.Pixels
                 for i = 0 to fb.Px.Length - 1 do
                     let sc = tpx.[i]
                     let maskAlpha = float (Pixel.a mpx.[i]) / 255.0
@@ -3238,8 +3362,8 @@ module Raster =
             | SaveRestore cmds ->
                 let tmp = getTempFb fb.W fb.H
                 cmds |> List.iter (dispatchWithTransformAA tmp m aaSamples)
-                let tpx = tmp.Px.Span
-                let fpx = fb.Px.Span
+                let tpx = tmp.Pixels
+                let fpx = fb.Pixels
                 for i = 0 to fb.Px.Length - 1 do
                     let sc = tpx.[i]
                     if Pixel.a sc > 0uy then
@@ -3250,8 +3374,8 @@ module Raster =
             | Blend (mode, cmds) ->
                 let tmp = getTempFb fb.W fb.H
                 cmds |> List.iter (dispatchWithTransformAA tmp m aaSamples)
-                let tpx = tmp.Px.Span
-                let fpx = fb.Px.Span
+                let tpx = tmp.Pixels
+                let fpx = fb.Pixels
                 for i = 0 to fb.Px.Length - 1 do
                     let sc = tpx.[i]
                     if Pixel.a sc > 0uy then
@@ -3262,43 +3386,7 @@ module Raster =
                 cmds |> List.iter (dispatchWithTransformAA tmp m aaSamples)
                 compositeFilteredLayer fb filters tmp
                 releaseTempFb tmp
-            | DrawGlyphs (origin, runs, paint) ->
-                let ox, oy = float origin.X, float origin.Y
-                let paint' = transformPaint m paint
-                for run in runs do
-                    let s = run.FontSize / Text.unitsPerEm run.Font
-                    let ppem = int (round run.FontSize)
-                    let exactBitmapSize =
-                        match run.Font.Face with
-                        | Text.BitmapFace _ -> true
-                        | Text.OutlineFace _ -> run.FontSize = float ppem
-                    let useBitmapCache = isPureTranslation m && exactBitmapSize && ppem >= 1 && ppem <= 128
-                    for g in run.Glyphs do
-                        if useBitmapCache then
-                            let wx = ox + g.X + m.DX
-                            let wy = oy + g.Y + m.DY
-                            let dstX = int (floor wx)
-                            let dstY = int (floor wy)
-                            let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
-                            let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
-                            match getCachedGlyphBitmap run.Font g.GlyphId ppem subX subY aaSamples with
-                            | Some bmp ->
-                                match paint' with
-                                | Solid c -> blitGlyphSolid fb bmp dstX dstY c
-                                | _ -> blitGlyphPaint fb bmp dstX dstY paint'
-                            | None -> ()
-                        else
-                            match Text.tryGlyphBitmap run.Font g.GlyphId ppem with
-                            | Some bmp ->
-                                blitGlyphTransformed fb (fromTextBitmapGlyph bmp) (ox + g.X) (oy + g.Y) m paint'
-                            | None ->
-                                let outline = Text.glyphOutline run.Font g.GlyphId
-                                if not outline.IsEmpty then
-                                    let segs' = outline |> List.map (Text.translatePathSeg (ox + g.X) (oy + g.Y) s >> transformPathSeg m)
-                                    let contours = flattenPath segs'
-                                    match paint' with
-                                    | Solid c -> scanlineFillAA fb contours c aaSamples NonZero
-                                    | _ -> scanlineFillPaintAA fb contours paint' aaSamples NonZero
+            | DrawGlyphs (origin, runs, paint) -> drawGlyphs fb m aaSamples origin runs paint
             | _ -> dispatchWithTransform fb m cmd
     and dispatchTransparencyGroup (fb: Framebuffer) (m: Matrix3x2) (aaSamples: int)
                                   (conversion: ColorSpaceConversion option) (isolated: bool) (knockout: bool) (opacity: float)
@@ -3309,11 +3397,11 @@ module Raster =
                 | Some value when not isolated ->
                     let converted = getTempFb fb.W fb.H
                     for i = 0 to fb.Px.Length - 1 do
-                        converted.Px.Span.[i] <- convertTransparencyPixel value.ToGroup fb.Px.Span.[i]
+                        converted.Pixels.[i] <- convertTransparencyPixel value.ToGroup fb.Pixels.[i]
                     converted
                 | _ -> fb
             let group = getTempFb fb.W fb.H
-            if not isolated then groupBackdrop.Px.Span.CopyTo(group.Px.Span)
+            if not isolated then Framebuffer.blit groupBackdrop 0 group 0 group.Px.Length
             let alpha = if isolated && not knockout then group else getTempFb fb.W fb.H
             if isolated && not knockout then
                 for cmd in cmds do
@@ -3328,11 +3416,11 @@ module Raster =
                     for obj in transparencyObjects cmd do
                         let samples, obj = transparencyObjectSampling aaSamples obj
                         let sourceCmd, objectMode = transparencyObjectBlend obj
-                        source.Px.Span.Clear()
+                        Framebuffer.fill source 0 source.Px.Length 0u
                         dispatchWithTransformAA source m samples sourceCmd
                         match shape with
                         | Some shapeFb ->
-                            shapeFb.Px.Span.Clear()
+                            Framebuffer.fill shapeFb 0 shapeFb.Px.Length 0u
                             dispatchWithTransformAA shapeFb m samples (Cmd.shapeOf obj)
                         | None -> ()
                         if transparencyNeedsBackdrop obj then
@@ -3344,9 +3432,9 @@ module Raster =
                                     candidate <- Some value
                                     value
                             if knockout then
-                                if isolated then candidateFb.Px.Span.Clear()
-                                else groupBackdrop.Px.Span.CopyTo(candidateFb.Px.Span)
-                            else group.Px.Span.CopyTo(candidateFb.Px.Span)
+                                if isolated then Framebuffer.fill candidateFb 0 candidateFb.Px.Length 0u
+                                else Framebuffer.blit groupBackdrop 0 candidateFb 0 candidateFb.Px.Length
+                            else Framebuffer.blit group 0 candidateFb 0 candidateFb.Px.Length
                             dispatchWithTransformAA candidateFb m samples obj
                             accumulateTransparencyCandidate group alpha groupBackdrop candidateFb source shape isolated
                         else
@@ -3371,7 +3459,7 @@ module Raster =
         let pixels, copyBack =
             match Framebuffer.tryGetArray fb with
             | Some pixels when pixels.Length = fb.W * fb.H -> pixels, false
-            | _ -> fb.Px.ToArray(), true
+            | _ -> Framebuffer.snapshot fb, true
         let renderObject commands : ComponentCompositor.RasterRect =
             let result = Array.zeroCreate<uint32> (fb.W * fb.H)
             let target = Framebuffer.ofArray result fb.W fb.H
@@ -3379,7 +3467,7 @@ module Raster =
             { ComponentCompositor.RasterRect.X = 0; Y = 0; Width = fb.W; Height = fb.H; Pixels = result }
         let bounds _ : ComponentCompositor.Bounds = { X = 0; Y = 0; Width = fb.W; Height = fb.H }
         ComponentCompositor.render fb.W fb.H pixels renderObject bounds cmd
-        if copyBack then System.Span<uint32>(pixels).CopyTo(fb.Px.Span)
+        if copyBack then Framebuffer.blit (Framebuffer.ofArray pixels fb.W fb.H) 0 fb 0 pixels.Length
 
 
     let dispatch (fb: Framebuffer) (cmd: Cmd) =
@@ -3400,6 +3488,7 @@ module Raster =
 
     let create () : Backend =
         let mutable fb = Framebuffer.create 1 1 Color.black
+#if !RBT
         let profileSubmit (cmds: Cmd list) =
             let times = Dictionary<string, float>()
             let counts = Dictionary<string, int>()
@@ -3487,11 +3576,14 @@ module Raster =
                 |> Seq.map (fun (kind, count, ms) -> sprintf "%s=%d/%.1fms" kind count ms)
                 |> String.concat " "
             eprintfn "[raster-profile] %s" summary
+#endif
         { Init = fun w h -> fb <- Framebuffer.create w h Color.black
           InitInto = fun target -> clearFb target Color.black; fb <- target
           Submit = fun cmds ->
+#if !RBT
               if System.Environment.GetEnvironmentVariable("BROWSER_TRACE_RASTER_PROFILE") = "1" then
                   profileSubmit cmds
               else
+#endif
                   cmds |> List.iter (dispatchWithTransformAA fb Matrix3x2.identity 4)
           Finish = fun () -> fb }

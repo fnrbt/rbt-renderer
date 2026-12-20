@@ -20,11 +20,11 @@ module ImageReduction =
             // Never upsample here: magnification is the backend's sampling policy.
             let w = max 1 (int (ceil (min sw xLength)))
             let h = max 1 (int (ceil (min sh yLength)))
-            let ctx = Rbt.Image.Codecs.DecodeContext()
-#if FABLE_COMPILER
+            let ctx = Rbt.Image.Codecs.DecodeContext(Rbt.Image.DecodeOptions.Default)
+#if FABLE_COMPILER || RBT
             let pixels = source.Px
 #else
-            let pixels: System.ReadOnlyMemory<uint32> = source.Px
+            let pixels = System.Memory<uint32>.op_Implicit source.Px
 #endif
             let result = Rbt.Image.Codecs.Resample.downscaleRegion ctx pixels source.W source.H sx sy sw sh w h
             Framebuffer.ofArray result w h, rect 0.0 0.0 (float w) (float h)

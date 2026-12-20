@@ -1,5 +1,9 @@
 namespace Rbt.Renderer
 
+#if RBT
+open Rbt.Stdlib
+#endif
+
 /// Component-space transparency. Surfaces store premultiplied straight-space
 /// components followed by alpha, in a Fable-compatible Float32Array.
 module ComponentCompositor =

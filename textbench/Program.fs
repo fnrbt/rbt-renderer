@@ -188,10 +188,32 @@ let checkFractionalCpuGlyphs font =
                     failwithf "Fractional CPU glyph differs from its outline at size %g (explicit AA %b)" size explicitAa
         printfn "PASS fractional CPU glyph size %g" size
 
+let private checkPcf () =
+    let status = PcfChecks.checkFont ()
+    if status <> 1 then failwithf "PCF metrics or layout mismatch: %d" status
+    // FreeType's 16 ppem monochrome rows, MSB first. Comparing the entire
+    // frame also checks the pen origin, baseline and transparent margins.
+    let checkA font width (rows: int[]) =
+        let fb = renderOurs font 16.0 "A" 16 20 2.0 16.0
+        for y = 0 to fb.H - 1 do
+            for x = 0 to fb.W - 1 do
+                let ink =
+                    y >= 4 && y < 16 && x >= 2 && x < width + 2
+                    && (rows.[y - 4] &&& (1 <<< (width + 1 - x))) <> 0
+                let expected = if ink then 0xffffffffu else 0u
+                if fb.Px.Span.[y * fb.W + x] <> expected then
+                    failwithf "PCF raster mismatch for %d-pixel A at (%d,%d)" width x y
+    checkA (NotoSans.regular ()) 10 [|48; 48; 56; 104; 72; 204; 132; 254; 390; 258; 259; 769|]
+    checkA (NotoSans.bold ()) 11 [|112; 120; 216; 216; 220; 460; 396; 510; 1022; 774; 775; 1799|]
+    printfn "PASS Noto Sans regular and bold PCF layout and rasterization"
+
 // ── Main entry point ──
 
 [<EntryPoint>]
 let main argv =
+    if Array.contains "--pcf" argv then
+        checkPcf ()
+        exit 0
     let fontPath =
         match argv |> Array.tryHead with
         | Some p when File.Exists p -> p
