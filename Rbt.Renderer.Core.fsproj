@@ -21,6 +21,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="PixelRaster.fs" />
+    <Compile Include="RectScene.fs" />
     <Compile Include="Types.fs" />
     <Compile Include="ImageReduction.fs" />
     <Compile Include="Pcf.fs" />
