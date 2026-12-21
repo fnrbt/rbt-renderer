@@ -19,9 +19,26 @@ module Text =
     }
 #endif
 
+#if RBT
+    /// On-demand outline rasterizer supplied by the OS font capability host.
+    /// Avoids nearest-neighbor bitmap scaling across UI sizes (Wisp/wm2).
+    type ScalableFont = {
+        Lookup: int -> int option
+        DefaultGlyph: int option
+        Rasterize: int -> int -> Pcf.GlyphBitmap option
+        Advance: int -> float -> float
+        Ascender: float -> float
+        Descender: float -> float   // positive baseline-to-bottom distance
+        LineHeight: float -> float
+        UnitsPerEm: float
+    }
+#endif
+
     type FontFace =
 #if !RBT
         | OutlineFace of OutlineFontData
+#else
+        | ScalableFace of ScalableFont
 #endif
         | BitmapFace of Pcf.Font
 
@@ -356,6 +373,16 @@ module Text =
         match font.Face with
 #if !RBT
         | OutlineFace _ -> None
+#else
+        | ScalableFace sf ->
+            sf.Rasterize glyphId ppem
+            |> Option.map (fun g ->
+                { Alpha = g.Alpha
+                  W = g.W
+                  H = g.H
+                  BearingX = g.BearingX
+                  BearingY = g.BearingY
+                  ByteSize = g.ByteSize })
 #endif
         | BitmapFace pcfFont ->
             Pcf.glyphBitmap pcfFont glyphId
@@ -367,6 +394,8 @@ module Text =
         match font.Face with
 #if !RBT
         | OutlineFace outline -> global.Rbt.Text.Engine.unitsPerEm outline.TextFont
+#else
+        | ScalableFace sf -> sf.UnitsPerEm
 #endif
         | BitmapFace pcfFont -> float pcfFont.PixelSize
 
@@ -374,6 +403,8 @@ module Text =
         match font.Face with
 #if !RBT
         | OutlineFace outline -> global.Rbt.Text.Engine.ascender outline.TextFont fontSize
+#else
+        | ScalableFace sf -> sf.Ascender fontSize
 #endif
         | BitmapFace pcfFont -> float pcfFont.Ascender * fontSize / unitsPerEm font
 
@@ -381,6 +412,8 @@ module Text =
         match font.Face with
 #if !RBT
         | OutlineFace outline -> global.Rbt.Text.Engine.descender outline.TextFont fontSize
+#else
+        | ScalableFace sf -> -(sf.Descender fontSize)
 #endif
         | BitmapFace pcfFont -> -float pcfFont.Descender * fontSize / unitsPerEm font
 
@@ -388,6 +421,8 @@ module Text =
         match font.Face with
 #if !RBT
         | OutlineFace outline -> global.Rbt.Text.Engine.lineHeight outline.TextFont fontSize
+#else
+        | ScalableFace sf -> sf.LineHeight fontSize
 #endif
         | BitmapFace pcfFont ->
             float (pcfFont.Ascender + pcfFont.Descender) * fontSize / unitsPerEm font
@@ -414,7 +449,9 @@ module Text =
     let winAscent (font: FontData) (fontSize: float) : float =
         match font.Face with
         | BitmapFace _ -> ascender font fontSize
-#if !RBT
+#if RBT
+        | ScalableFace sf -> sf.Ascender fontSize
+#else
         | OutlineFace outline ->
             match outline.OtFont.OS2 with
             | Some os2 when not (useTypoMetrics font) ->
@@ -430,7 +467,9 @@ module Text =
         // Positive number; baseline-to-em-bottom distance.
         match font.Face with
         | BitmapFace pcfFont -> float pcfFont.Descender * fontSize / unitsPerEm font
-#if !RBT
+#if RBT
+        | ScalableFace sf -> sf.Descender fontSize
+#else
         | OutlineFace outline ->
             match outline.OtFont.OS2 with
             | Some os2 when not (useTypoMetrics font) ->
@@ -450,6 +489,9 @@ module Text =
 #if !RBT
         | OutlineFace outline ->
             Rbt.Shaper.OpenType.Types.CmapLookup.lookup outline.ShFont.Cmap codepoint <> 0
+#else
+        | ScalableFace sf ->
+            Option.isSome (sf.Lookup codepoint)
 #endif
         | BitmapFace pcfFont ->
             Pcf.hasGlyph pcfFont codepoint
@@ -553,9 +595,17 @@ module Text =
                     if selected.Id <> font.Id then
                         font <- selected
                         scale <- size / unitsPerEm font
-                let (BitmapFace pcf) = font.Face
-                let glyphId = bitmapGlyphId pcf cp
-                let advance = Math.Round(bitmapAdvance pcf scale glyphId, MidpointRounding.AwayFromZero)
+                let struct (glyphId, advance) =
+                    match font.Face with
+                    | BitmapFace pcf ->
+                        let gid = bitmapGlyphId pcf cp
+                        struct (gid, Math.Round(bitmapAdvance pcf scale gid, MidpointRounding.AwayFromZero))
+                    | ScalableFace sf ->
+                        let gid =
+                            match sf.Lookup cp with
+                            | Some g -> g
+                            | None -> Option.defaultValue 0 sf.DefaultGlyph
+                        struct (gid, sf.Advance gid size)
                 match emit with
                 | None -> ()
                 | Some draw -> draw font glyphId x advance
