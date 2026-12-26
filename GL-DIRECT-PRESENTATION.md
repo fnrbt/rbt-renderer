@@ -118,12 +118,20 @@ Painting a color over the same opaque color therefore preserves every component
 at every source alpha; truncation previously shifted encoded ICC components
 before the group's display conversion.
 
-GL text atlas resolution is selected in device space for positive axis-aligned
-scales. Glyph positions include the transform before subpixel quantization;
-horizontal stretch is preserved on the device-space quad. This prevents a
-one-point source glyph under a larger text matrix becoming an enlarged pixel
-block. Other transformed outline text uses scalable distance fields or outlines,
-not the untransformed small bitmap. Subpoint SDF quads retain their true bounds.
+GL renders outlines at fractional device sizes, including rotation, skew and
+reflection. Solid text up to 128 pixels on both em axes uses cached coverage
+masks with quarter-pixel positioning. Larger outlines are antialiased in the
+visible run bounds. Bitmap fonts retain integer strikes.
+
+CPU and GL increase stroke weight by 0.075 pixels horizontally and 0.05
+vertically from 6 to 14 device pixels, tapering to the original outlines at
+24 pixels. Both backends adjust antialiased text edges for foreground
+brightness before applying opacity. Layout and non-text drawing are unchanged.
+Use `--gl-compare` in
+place of `--gl-transforms` below to compare zero, half (default) and full
+weight adjustments against Skia on light and dark backgrounds at four scales.
+Use `--gl-glyphs` for stroke weight, fractional and large text, atlas growth and
+opacity checks.
 
 The focused GL regression mode checks scale, nonuniform stretch, rotation,
 skew and reflection at source sizes 1 and 0.01, plus exact small-text scale

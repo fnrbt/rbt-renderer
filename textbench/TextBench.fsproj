@@ -16,6 +16,8 @@
     <Compile Include="SkiaRenderer.fs" />
     <Compile Include="../NotoSans.fs" />
     <Compile Include="PcfChecks.fs" />
+    <Compile Include="GlGlyphChecks.fs" />
+    <Compile Include="GlComparison.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 </Project>

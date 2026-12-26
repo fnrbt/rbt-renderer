@@ -13,19 +13,17 @@ void main() {
 }
 """
 
-    let textFragSrc = """
-#ifdef GL_OES_standard_derivatives
-#extension GL_OES_standard_derivatives : enable
-#endif
+    let private fragSrc = """
 precision highp float;
 uniform sampler2D uAtlas;
+uniform sampler2D uCoverage;
+uniform float uRow;
 uniform vec4 uColor;
 varying vec2 vUV;
 void main() {
-    float d = texture2D(uAtlas, vUV).r;
-    float w = 0.35 * fwidth(d);
-    float alpha = smoothstep(0.5 - w, 0.5 + w, d) * uColor.a;
-    gl_FragColor = vec4(uColor.rgb * alpha, alpha);
+    float mask = texture2D(uAtlas, vUV).r;
+    float coverage = texture2D(uCoverage, vec2((mask * 255.0 + 0.5) / 256.0, uRow)).r;
+    gl_FragColor = uColor * coverage;
 }
 """
 
@@ -36,62 +34,54 @@ void main() {
         LocMVP: int
         LocAtlas: int
         LocColor: int
+        LocCoverage: int
+        LocRow: int
+        CoverageTexture: int
     }
 
     let mutable private cached : TextShaderProgram option = None
+    let private uploadCoverage () =
+        let mutable tex = 0
+        Gl.glGenTextures(1, &tex)
+        Gl.glActiveTexture(Gl.GL_TEXTURE1)
+        Gl.glBindTexture(Gl.GL_TEXTURE_2D, tex)
+        let pin = System.Runtime.InteropServices.GCHandle.Alloc(Raster.TextCoverage.table, System.Runtime.InteropServices.GCHandleType.Pinned)
+        try
+            Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_LUMINANCE, 256, Raster.TextCoverage.Rows, 0, Gl.GL_LUMINANCE, Gl.GL_UNSIGNED_BYTE, pin.AddrOfPinnedObject())
+        finally pin.Free()
+        Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MIN_FILTER, Gl.GL_NEAREST)
+        Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MAG_FILTER, Gl.GL_NEAREST)
+        Gl.glActiveTexture(Gl.GL_TEXTURE0)
+        tex
 
-    let getTextShader () : TextShaderProgram =
+
+    let getShader () : TextShaderProgram =
         match cached with
         | Some s -> s
         | None ->
             let vs = Gl.compileShader Gl.GL_VERTEX_SHADER textVertSrc
-            let fs = Gl.compileShader Gl.GL_FRAGMENT_SHADER textFragSrc
-            let prog = Gl.linkProgram vs fs
-            let s =
-                { Program = prog
-                  LocPos = Gl.glGetAttribLocation(prog, "aPos")
-                  LocUV = Gl.glGetAttribLocation(prog, "aUV")
-                  LocMVP = Gl.glGetUniformLocation(prog, "uMVP")
-                  LocAtlas = Gl.glGetUniformLocation(prog, "uAtlas")
-                  LocColor = Gl.glGetUniformLocation(prog, "uColor") }
-            cached <- Some s
-            s
-
-    let clearCache () =
-        cached <- None
-
-/// Bitmap text shader — direct alpha sampling, no SDF smoothstep
-module BitmapTextShader =
-
-    let private fragSrc = """
-precision highp float;
-uniform sampler2D uAtlas;
-uniform vec4 uColor;
-varying vec2 vUV;
-void main() {
-    float alpha = texture2D(uAtlas, vUV).r * uColor.a;
-    gl_FragColor = vec4(uColor.rgb * alpha, alpha);
-}
-"""
-
-    let mutable private cached : TextShader.TextShaderProgram option = None
-
-    let getShader () : TextShader.TextShaderProgram =
-        match cached with
-        | Some s -> s
-        | None ->
-            let vs = Gl.compileShader Gl.GL_VERTEX_SHADER TextShader.textVertSrc
             let fs = Gl.compileShader Gl.GL_FRAGMENT_SHADER fragSrc
             let prog = Gl.linkProgram vs fs
-            let s : TextShader.TextShaderProgram =
+            let s : TextShaderProgram =
                 { Program = prog
                   LocPos = Gl.glGetAttribLocation(prog, "aPos")
                   LocUV = Gl.glGetAttribLocation(prog, "aUV")
                   LocMVP = Gl.glGetUniformLocation(prog, "uMVP")
                   LocAtlas = Gl.glGetUniformLocation(prog, "uAtlas")
-                  LocColor = Gl.glGetUniformLocation(prog, "uColor") }
+                  LocColor = Gl.glGetUniformLocation(prog, "uColor")
+                  LocCoverage = Gl.glGetUniformLocation(prog, "uCoverage")
+                  LocRow = Gl.glGetUniformLocation(prog, "uRow")
+                  CoverageTexture = uploadCoverage () }
             cached <- Some s
             s
 
     let clearCache () =
         cached <- None
+
+    let internal releaseCoverage () =
+        match cached with
+        | Some shader ->
+            let mutable tex = shader.CoverageTexture
+            Gl.glDeleteTextures(1, &tex)
+            clearCache ()
+        | None -> ()

@@ -35,7 +35,6 @@ void main() {
           mutable FboPool: FboPool
           mutable ActiveFbo: int
           mutable ActiveClips: ((float * float) list list * FillRule) list
-          mutable TextAtlasTex: int
           mutable TexCache: System.Collections.Generic.Dictionary<uint32[], int> }
 
     let ortho (w: float32) (h: float32) : float32[] =
@@ -498,6 +497,13 @@ void main() {
                 tex
         else uploadTexture fb
 
+    let private releaseTransientTexture (st: GlState) fb =
+        match Framebuffer.tryGetArray fb with
+        | Some pixels ->
+            let mutable tex = 0
+            if st.TexCache.Remove(pixels, &tex) then Gl.glDeleteTextures(1, &tex)
+        | None -> ()
+
     let flushTexCache (st: GlState) =
         for kvp in st.TexCache do
             let mutable t = kvp.Value
@@ -619,8 +625,25 @@ void main() {
 
     // ── Bitmap glyph atlas for pixel-perfect small text on GPU ──
 
+    // Atlas growth can happen mid-run. Normalize texels only after packing every glyph.
+    let private glyphQuad (verts: float32[]) i x0 y0 x1 y1 x y w h atlasW atlasH =
+        let u0, v0 = float32 x / float32 atlasW, float32 y / float32 atlasH
+        let u1, v1 = float32 (x + w) / float32 atlasW, float32 (y + h) / float32 atlasH
+        let inline vertex j px py u v =
+            verts.[i+j] <- px
+            verts.[i+j+1] <- py
+            verts.[i+j+2] <- u
+            verts.[i+j+3] <- v
+        vertex 0 x0 y0 u0 v0
+        vertex 4 x1 y0 u1 v0
+        vertex 8 x1 y1 u1 v1
+        vertex 12 x0 y0 u0 v0
+        vertex 16 x1 y1 u1 v1
+        vertex 20 x0 y1 u0 v1
+        i + 24
+
     type private BitmapGlyphEntry = {
-        U0: float32; V0: float32; U1: float32; V1: float32
+        X: int; Y: int
         BearingX: int; BearingY: int; W: int; H: int
     }
 
@@ -628,7 +651,7 @@ void main() {
         mutable Pixels: byte[]
         mutable AtlasW: int; mutable AtlasH: int
         mutable CursorX: int; mutable CursorY: int; mutable RowH: int
-        Entries: Collections.Generic.Dictionary<int * int * int * int * int, BitmapGlyphEntry>
+        Entries: Collections.Generic.Dictionary<struct (int * int * Matrix3x2), BitmapGlyphEntry>
         mutable Dirty: bool
         mutable TexId: int
     }
@@ -649,13 +672,17 @@ void main() {
         bitmapAtlas.TexId <- 0
         bitmapAtlas.Dirty <- true
 
-    let private ensureBitmapGlyph (font: Text.FontData) (glyphId: int) (ppem: int) (subX: int) (subY: int) : BitmapGlyphEntry option =
-        let fontHash = Text.fontId font
-        let key = (fontHash, glyphId, ppem, subX, subY)
+    let private ensureBitmapGlyph (font: Text.FontData) glyphId (em: Matrix3x2) =
+        let key = struct (Text.fontId font, glyphId, em)
         match bitmapAtlas.Entries.TryGetValue(key) with
         | true, e -> Some e
         | _ ->
-            match Raster.rasterizeGlyphBitmap font glyphId ppem subX subY 4 with
+            let upm = Text.unitsPerEm font
+            let transform =
+                { em with M11 = em.M11 / upm; M12 = em.M12 / upm
+                          M21 = em.M21 / upm; M22 = em.M22 / upm }
+            let ppem = sqrt (em.M21 * em.M21 + em.M22 * em.M22)
+            match Raster.rasterizeGlyphWith font glyphId ppem 4 (Raster.transformPathSeg transform) with
             | None -> None
             | Some bmp ->
                 let atlas = bitmapAtlas
@@ -677,10 +704,7 @@ void main() {
                     for row = 0 to gh - 1 do
                         Array.Copy(bmp.Alpha, row * gw, atlas.Pixels, (ay + row) * atlas.AtlasW + ax, gw)
                     let entry = {
-                        U0 = float32 ax / float32 atlas.AtlasW
-                        V0 = float32 ay / float32 atlas.AtlasH
-                        U1 = float32 (ax + gw) / float32 atlas.AtlasW
-                        V1 = float32 (ay + gh) / float32 atlas.AtlasH
+                        X = ax; Y = ay
                         BearingX = bmp.BearingX; BearingY = bmp.BearingY
                         W = gw; H = gh
                     }
@@ -1178,15 +1202,7 @@ void main() {
             // A filtered framebuffer is transient. Do not retain a new texture on
             // every frame in the persistent backend's source-image cache.
             if not (obj.ReferenceEquals(filtered, src)) then
-                match Framebuffer.tryGetArray filtered with
-                | Some pixels ->
-                    match st.TexCache.TryGetValue pixels with
-                    | true, tex ->
-                        st.TexCache.Remove pixels |> ignore
-                        let mutable texture = tex
-                        Gl.glDeleteTextures(1, &texture)
-                    | _ -> ()
-                | None -> ()
+                releaseTransientTexture st filtered
 
         | DrawImage (src, srcRect, dstRect, smooth) ->
             let tex = getOrUploadTexture st src
@@ -2033,30 +2049,48 @@ void main() {
 
         | DrawGlyphs (origin, runs, paint) ->
             let ox, oy = float origin.X, float origin.Y
-            let bitmapInDeviceSpace = m.M12 = 0.0 && m.M21 = 0.0 && m.M11 > 0.0 && m.M22 > 0.0
-            let bitmapStretchX = if bitmapInDeviceSpace then m.M11 / m.M22 else 1.0
+            let axisAligned = m.M12 = 0.0 && m.M21 = 0.0 && m.M11 > 0.0 && m.M22 > 0.0
             for run in runs do
                 let fontSize = run.FontSize
-                let bitmapSize = if bitmapInDeviceSpace then fontSize * m.M22 else fontSize
-                let ppem = max 1 (int (round bitmapSize))
-                if Text.isBitmapFont run.Font || (bitmapInDeviceSpace && ppem <= 48) then
-                    // Axis-aligned scale/translation is baked into glyph resolution
-                    // and positions; preserve horizontal stretch on the device quad.
+                let bitmapFace = Text.isBitmapFont run.Font
+                let deviceSpace = not bitmapFace || axisAligned
+                let bitmapStretchX = if bitmapFace && axisAligned then m.M11 / m.M22 else 1.0
+                // Cache the two device-space em vectors, not a rounded font size.
+                // Bitmap strikes alone require an integer ppem and an unrotated mask.
+                let em =
+                    if bitmapFace then
+                        let size = max 1.0 (round (if axisAligned then fontSize * m.M22 else fontSize))
+                        Matrix3x2.scale size size
+                    else
+                        { M11 = fontSize * m.M11; M12 = fontSize * m.M12
+                          M21 = fontSize * m.M21; M22 = fontSize * m.M22; DX = 0.0; DY = 0.0 }
+                let cacheable =
+                    em.M11 * em.M11 + em.M12 * em.M12 <= 128.0 * 128.0 &&
+                    em.M21 * em.M21 + em.M22 * em.M22 <= 128.0 * 128.0
+                if bitmapFace || (cacheable && (match paint with Solid _ -> true | _ -> false)) then
+                    // Animated transforms can produce a different mask every frame.
+                    // Reclaim shelves between runs, never while building a draw.
+                    let atlas = bitmapAtlas
+                    if atlas.CursorY >= 4096 then
+                        atlas.Entries.Clear()
+                        atlas.CursorX <- 0
+                        atlas.CursorY <- 0
+                        atlas.RowH <- 0
                     let entries =
                         run.Glyphs |> Array.choose (fun g ->
-                            // Bake the sub-pixel offset into the cached bitmap (as the raster path does),
-                            // so every glyph in the run shares one baseline instead of rounding per-glyph.
-                            let wx = if bitmapInDeviceSpace then ((ox + g.X) * m.M11 + m.DX) / bitmapStretchX else ox + g.X
-                            let wy = if bitmapInDeviceSpace then (oy + g.Y) * m.M22 + m.DY else oy + g.Y
-                            let dstX = int (floor wx)
-                            let dstY = int (floor wy)
-                            let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
-                            let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
-                            match ensureBitmapGlyph run.Font g.GlyphId ppem subX subY with
+                            let x, y = ox + g.X, oy + g.Y
+                            let wx, wy = if deviceSpace then Raster.transformVec m x y else x, y
+                            let wx = wx / bitmapStretchX
+                            let dstX, dstY = floor wx, floor wy
+                            let mask =
+                                if bitmapFace then em
+                                else { em with DX = floor ((wx - dstX) * 4.0) * 0.25
+                                               DY = floor ((wy - dstY) * 4.0) * 0.25 }
+                            let dstX, dstY = int dstX, int dstY
+                            match ensureBitmapGlyph run.Font g.GlyphId mask with
                             | Some entry -> Some (dstX, dstY, entry)
                             | None -> None)
                     // Upload bitmap atlas texture if dirty
-                    let atlas = bitmapAtlas
                     if atlas.Dirty then
                         if atlas.TexId = 0 then
                             let mutable tex = 0
@@ -2080,95 +2114,20 @@ void main() {
                         let y0 = float32 (dstY + entry.BearingY)
                         let x1 = x0 + float32 (float entry.W * bitmapStretchX)
                         let y1 = y0 + float32 entry.H
-                        verts.[vi] <- x0; verts.[vi+1] <- y0; verts.[vi+2] <- entry.U0; verts.[vi+3] <- entry.V0; vi <- vi + 4
-                        verts.[vi] <- x1; verts.[vi+1] <- y0; verts.[vi+2] <- entry.U1; verts.[vi+3] <- entry.V0; vi <- vi + 4
-                        verts.[vi] <- x1; verts.[vi+1] <- y1; verts.[vi+2] <- entry.U1; verts.[vi+3] <- entry.V1; vi <- vi + 4
-                        verts.[vi] <- x0; verts.[vi+1] <- y0; verts.[vi+2] <- entry.U0; verts.[vi+3] <- entry.V0; vi <- vi + 4
-                        verts.[vi] <- x1; verts.[vi+1] <- y1; verts.[vi+2] <- entry.U1; verts.[vi+3] <- entry.V1; vi <- vi + 4
-                        verts.[vi] <- x0; verts.[vi+1] <- y1; verts.[vi+2] <- entry.U0; verts.[vi+3] <- entry.V1; vi <- vi + 4
-                    // Draw with bitmap text shader (direct alpha, no SDF smoothstep)
-                    let ts = BitmapTextShader.getShader ()
+                        vi <- glyphQuad verts vi x0 y0 x1 y1 entry.X entry.Y entry.W entry.H atlas.AtlasW atlas.AtlasH
+                    let ts = TextShader.getShader ()
                     if entries.Length > 0 && vi > 0 then
                         Gl.glUseProgram(ts.Program)
-                        Gl.glUniformMatrix4fv(ts.LocMVP, 1, false, if bitmapInDeviceSpace then orthoBase else mvp)
-                        let (cr, cg, cb, ca) =
-                            match paint with
-                            | Solid c ->
-                                let a = float32 c.A / 255.0f
-                                (float32 c.R / 255.0f * a, float32 c.G / 255.0f * a, float32 c.B / 255.0f * a, a)
-                            | _ -> (1.0f, 1.0f, 1.0f, 1.0f)
-                        Gl.glUniform4f(ts.LocColor, cr, cg, cb, ca)
-                        Gl.glActiveTexture(Gl.GL_TEXTURE0)
-                        Gl.glBindTexture(Gl.GL_TEXTURE_2D, atlas.TexId)
-                        Gl.glUniform1i(ts.LocAtlas, 0)
-                        Gl.glBindBuffer(Gl.GL_ARRAY_BUFFER, st.Vbo)
-                        let handle = GCHandle.Alloc(verts, GCHandleType.Pinned)
-                        try Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (verts.Length * 4), handle.AddrOfPinnedObject(), Gl.GL_DYNAMIC_DRAW)
-                        finally handle.Free()
-                        Gl.glEnableVertexAttribArray(ts.LocPos)
-                        Gl.glEnableVertexAttribArray(ts.LocUV)
-                        Gl.glVertexAttribPointer(ts.LocPos, 2, Gl.GL_FLOAT, false, 16, nativeint 0)
-                        Gl.glVertexAttribPointer(ts.LocUV, 2, Gl.GL_FLOAT, false, 16, nativeint 8)
-                        Gl.glDrawArrays(Gl.GL_TRIANGLES, 0, entries.Length * 6)
-                        Gl.glDisableVertexAttribArray(ts.LocUV)
-                        restoreMainState st
-                elif fontSize <= 80.0 then
-                    // Distance fields remain scalable under a transformed small
-                    // font; unlike bitmap glyphs they retain subpixel coverage.
-                    let atlas = SdfAtlas.getAtlas run.Font
-                    let entries =
-                        run.Glyphs |> Array.map (fun g -> (g, SdfAtlas.ensureGlyph atlas run.Font g.GlyphId))
-                    if atlas.Dirty then
-                        if atlas.TexId = 0 then
-                            let mutable tex = 0
-                            Gl.glGenTextures(1, &tex)
-                            atlas.TexId <- tex
-                        Gl.glActiveTexture(Gl.GL_TEXTURE0)
-                        Gl.glBindTexture(Gl.GL_TEXTURE_2D, atlas.TexId)
-                        let h = GCHandle.Alloc(atlas.Pixels, GCHandleType.Pinned)
-                        try Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_LUMINANCE, atlas.W, atlas.H, 0, Gl.GL_LUMINANCE, Gl.GL_UNSIGNED_BYTE, h.AddrOfPinnedObject())
-                        finally h.Free()
-                        Gl.glGenerateMipmap(Gl.GL_TEXTURE_2D)
-                        Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MIN_FILTER, Gl.GL_LINEAR_MIPMAP_LINEAR)
-                        Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MAG_FILTER, Gl.GL_LINEAR)
-                        Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_WRAP_S, Gl.GL_CLAMP_TO_EDGE)
-                        Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_WRAP_T, Gl.GL_CLAMP_TO_EDGE)
-                        atlas.Dirty <- false
-                        st.TextAtlasTex <- atlas.TexId
-                    let verts = Array.zeroCreate<float32> (entries.Length * 6 * 4)
-                    let mutable vi = 0
-                    for (g, entry) in entries do
-                        let gx = float32 (ox + g.X + entry.BearingX * fontSize)
-                        let gy = float32 (oy + g.Y - (entry.BearingY + entry.GlyphH) * fontSize)
-                        let gw = float32 (entry.GlyphW * fontSize)
-                        let gh = float32 (entry.GlyphH * fontSize)
-                        let maxDim = max gw gh
-                        let cellSize =
-                            if maxDim > 0.0f then maxDim * float32 SdfAtlas.SdfSize / float32 (SdfAtlas.SdfSize - 2 * SdfAtlas.SdfPadding)
-                            else float32 fontSize * 0.3f
-                        let padX = (cellSize - gw) / 2.0f
-                        let padY = (cellSize - gh) / 2.0f
-                        let x0 = gx - padX
-                        let y0 = gy - padY
-                        let x1 = gx + gw + padX
-                        let y1 = gy + gh + padY
-                        verts.[vi] <- x0; verts.[vi+1] <- y0; verts.[vi+2] <- entry.U0; verts.[vi+3] <- entry.V0; vi <- vi + 4
-                        verts.[vi] <- x1; verts.[vi+1] <- y0; verts.[vi+2] <- entry.U1; verts.[vi+3] <- entry.V0; vi <- vi + 4
-                        verts.[vi] <- x1; verts.[vi+1] <- y1; verts.[vi+2] <- entry.U1; verts.[vi+3] <- entry.V1; vi <- vi + 4
-                        verts.[vi] <- x0; verts.[vi+1] <- y0; verts.[vi+2] <- entry.U0; verts.[vi+3] <- entry.V0; vi <- vi + 4
-                        verts.[vi] <- x1; verts.[vi+1] <- y1; verts.[vi+2] <- entry.U1; verts.[vi+3] <- entry.V1; vi <- vi + 4
-                        verts.[vi] <- x0; verts.[vi+1] <- y1; verts.[vi+2] <- entry.U0; verts.[vi+3] <- entry.V1; vi <- vi + 4
-                    let ts = TextShader.getTextShader ()
-                    if entries.Length > 0 && vi > 0 then
-                        Gl.glUseProgram(ts.Program)
-                        Gl.glUniformMatrix4fv(ts.LocMVP, 1, false, mvp)
-                        let (cr, cg, cb, ca) =
-                            match paint with
-                            | Solid c ->
-                                let a = float32 c.A / 255.0f
-                                (float32 c.R / 255.0f * a, float32 c.G / 255.0f * a, float32 c.B / 255.0f * a, a)
-                            | _ -> (1.0f, 1.0f, 1.0f, 1.0f)
-                        Gl.glUniform4f(ts.LocColor, cr, cg, cb, ca)
+                        Gl.glUniformMatrix4fv(ts.LocMVP, 1, false, if deviceSpace then orthoBase else mvp)
+                        let color = match paint with Solid c -> c | _ -> Color.white
+                        let a = float32 color.A / 255.0f
+                        let scale = a / 255.0f
+                        Gl.glUniform4f(ts.LocColor, float32 color.R * scale, float32 color.G * scale, float32 color.B * scale, a)
+                        let row = Raster.TextCoverage.row color
+                        Gl.glUniform1f(ts.LocRow, (float32 row + 0.5f) / float32 Raster.TextCoverage.Rows)
+                        Gl.glActiveTexture(Gl.GL_TEXTURE1)
+                        Gl.glBindTexture(Gl.GL_TEXTURE_2D, ts.CoverageTexture)
+                        Gl.glUniform1i(ts.LocCoverage, 1)
                         Gl.glActiveTexture(Gl.GL_TEXTURE0)
                         Gl.glBindTexture(Gl.GL_TEXTURE_2D, atlas.TexId)
                         Gl.glUniform1i(ts.LocAtlas, 0)
@@ -2184,15 +2143,35 @@ void main() {
                         Gl.glDisableVertexAttribArray(ts.LocUV)
                         restoreMainState st
                 else
-                    // Vector path for large text: outline → stencil fill.
-                    let s = fontSize / Text.unitsPerEm run.Font
-                    for g in run.Glyphs do
-                        let outline = Text.glyphOutline run.Font g.GlyphId
-                        if not outline.IsEmpty then
-                            let positioned = outline |> List.map (Text.translatePathSeg (ox + g.X) (oy + g.Y) s)
-                            let contours = Raster.flattenPath positioned
-                            if not (stencilFillContoursWithPaint st contours EvenOdd paint mvp) then
-                                softwareFallback st cmd m softFb
+                    // Large outlines and painted text: rasterize only the visible run
+                    // bounds with AA, then composite in order under the active GL clip.
+                    let scale = fontSize / Text.unitsPerEm run.Font
+                    let ppem = sqrt (em.M21 * em.M21 + em.M22 * em.M22)
+                    let mutable left, top, right, bottom = st.W, st.H, 0, 0
+                    let paths =
+                        run.Glyphs |> Array.choose (fun g ->
+                            let path =
+                                Text.glyphOutline run.Font g.GlyphId
+                                |> List.map (Text.translatePathSeg (ox + g.X) (oy + g.Y) scale >> Raster.transformPathSeg m)
+                            match Raster.pathBounds path with
+                            | Some (x0,y0,x1,y1) when x1 >= 0 && y1 >= 0 && x0 <= st.W && y0 <= st.H ->
+                                left <- min left (max 0 (x0 - 1))
+                                top <- min top (max 0 (y0 - 1))
+                                right <- max right (min st.W (x1 + 1))
+                                bottom <- max bottom (min st.H (y1 + 1))
+                                Some path
+                            | _ -> None)
+                    if right > left && bottom > top then
+                        let tile = Framebuffer.create (right-left) (bottom-top) (Color.rgba 0uy 0uy 0uy 0uy)
+                        let dx, dy = -float left, -float top
+                        let localPaint = Raster.transformPaint { m with DX = m.DX + dx; DY = m.DY + dy } paint
+                        for path in paths do
+                            let contours =
+                                Raster.flattenPath path |> Raster.darkenGlyph ppem
+                                |> List.map (List.map (fun (x,y) -> x + dx, y + dy))
+                            Raster.fillGlyphAA tile contours localPaint 4
+                        dispatch st orthoBase Matrix3x2.identity softFb (Blit(tile, vec2 (float left) (float top), 1.0))
+                        releaseTransientTexture st tile
 
         | Blit (src, dstPos, opacity) ->
             let tex = getOrUploadTexture st src
@@ -2282,7 +2261,7 @@ void main() {
             { W = 1; H = 1; Egl = { Egl.Display = nativeint 0; Surface = nativeint 0; Context = nativeint 0 }
               Program = 0; LocPos = 0; LocMVP = 0; LocColor = 0; Vbo = 0
               Fbo = 0; ColorRb = 0; StencilRb = 0
-              FboPool = createPool 1 1; ActiveFbo = 0; ActiveClips = []; TextAtlasTex = 0
+              FboPool = createPool 1 1; ActiveFbo = 0; ActiveClips = []
               TexCache = System.Collections.Generic.Dictionary<uint32[], int>() }
         let mutable softFb = Framebuffer.create 1 1 Color.black
         let mutable orthoBase = ortho 1.0f 1.0f
@@ -2296,8 +2275,6 @@ void main() {
             flushTexCache st
             GlslCompiler.clearCaches ()
             TextShader.clearCache ()
-            BitmapTextShader.clearCache ()
-            SdfAtlas.clearCaches ()
             resetBitmapAtlasGl ()
             softFb <- Framebuffer.create w h { R = 0uy; G = 0uy; B = 0uy; A = 0uy }
             orthoBase <- ortho (float32 w) (float32 h)
@@ -2392,7 +2369,7 @@ void main() {
             { W = w; H = h; Egl = { Egl.Display = nativeint 0; Surface = nativeint 0; Context = nativeint 0 }
               Program = 0; LocPos = 0; LocMVP = 0; LocColor = 0; Vbo = 0
               Fbo = 0; ColorRb = 0; StencilRb = 0
-              FboPool = createPool w h; ActiveFbo = 0; ActiveClips = []; TextAtlasTex = 0
+              FboPool = createPool w h; ActiveFbo = 0; ActiveClips = []
               TexCache = System.Collections.Generic.Dictionary<uint32[], int>() }
         let mutable softFb = Framebuffer.create w h { R = 0uy; G = 0uy; B = 0uy; A = 0uy }
         let mutable orthoBase = ortho (float32 w) (float32 h)
@@ -2415,6 +2392,8 @@ void main() {
                         failwith $"eglMakeCurrent on external context failed (error 0x%X{Egl.eglGetError()})"
                     egl
                 | None -> Egl.init w h
+            TextShader.clearCache ()
+            resetBitmapAtlasGl ()
             st.W <- w; st.H <- h
             softFb <- Framebuffer.create w h { R = 0uy; G = 0uy; B = 0uy; A = 0uy }
             orthoBase <- ortho (float32 w) (float32 h)
@@ -2551,6 +2530,7 @@ void main() {
         let destroy () =
             if initialized then
                 flushTexCache st
+                TextShader.releaseCoverage ()
                 destroyPool st.FboPool
                 let mutable f = mainFbo
                 let mutable t = colorTex

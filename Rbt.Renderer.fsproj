@@ -18,6 +18,7 @@
     <PackageReference Include="Rbt.Image" Version="$(RbtImagePackageVersion)" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="TextBench" />
     <Compile Include="PixelRaster.fs" />
     <Compile Include="RectScene.fs" />
     <Compile Include="Virgl.fs" />
@@ -32,7 +33,6 @@
     <Compile Include="Raster.fs" />
     <Compile Include="GlInterop.fs" />
     <Compile Include="GlslCompiler.fs" />
-    <Compile Include="SdfAtlas.fs" />
     <Compile Include="TextShader.fs" />
     <Compile Include="GlBackend.fs" />
     <Compile Include="Dsl.fs" />
