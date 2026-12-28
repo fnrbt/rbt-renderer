@@ -189,6 +189,38 @@ let checkFractionalCpuGlyphs font =
                     failwithf "Fractional CPU glyph differs from its outline at size %g (explicit AA %b)" size explicitAa
         printfn "PASS fractional CPU glyph size %g" size
 
+    let gradient =
+        LinearGradient(vec2 0.0 0.0, vec2 53.0 4.0,
+                       [{ Offset = 0.0; StopColor = Color.white }
+                        { Offset = 1.0; StopColor = Color.rgba 50uy 80uy 100uy 75uy }], Pad)
+    let background = Color.rgba 28uy 40uy 112uy 183uy
+    for pass = 1 to 3 do
+        if pass = 3 then Raster.clearGlyphBitmapCache ()
+        for size in [9.333331; 13.333330; 13.37; 10.666664] do
+            let runs = Text.layout font size "gAVeOqH"
+            for x, y, dx, dy in [-2.13, 8.01, 0.0, 0.0; -2.09, 8.11, 0.0, 0.0; -2.13, 8.01, 1.39, 12.5] do
+                let origin = vec2 x y
+                let m = Matrix3x2.translate dx dy
+                let outlines =
+                    [ for run in runs do
+                        for g in run.Glyphs do
+                            let local = Text.translatePathSeg (x + g.X) (y + g.Y) (size / Text.unitsPerEm font)
+                            yield Text.glyphOutline font g.GlyphId
+                                  |> List.map (local >> Raster.transformPathSeg m)
+                                  |> Raster.flattenPath |> Raster.darkenGlyph size ]
+                for samples in [3; 4; 8] do
+                    for paint in [Solid Color.black; Solid (Color.rgba 239uy 151uy 32uy 121uy); gradient] do
+                        let actual =
+                            Scene.render (Raster.create ()) 36 21
+                                [Clear background; Group(m, 1.0, [AntiAlias(samples, [DrawGlyphs(origin, runs, paint)])])]
+                        let expected = Framebuffer.create 36 21 background
+                        for contours in outlines do
+                            Raster.fillGlyphAA expected contours (Raster.transformPaint m paint) samples
+                        for i = 0 to actual.Px.Length - 1 do
+                            if actual.Px.Span.[i] <> expected.Px.Span.[i] then
+                                failwithf "Fractional glyph mismatch: pass %d, %g px, origin %A, translation %A, AA %d, %A, pixel %d" pass size origin m samples paint i
+    printfn "PASS fractional glyph phases, clipping, paint, AA, reuse and cache clear"
+
 let private checkPcf () =
     let status = PcfChecks.checkFont ()
     if status <> 1 then failwithf "PCF metrics or layout mismatch: %d" status

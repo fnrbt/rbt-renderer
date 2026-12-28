@@ -1090,22 +1090,26 @@ module Raster =
 
     // ── Analytical anti-aliased scanline fill ──
 
-    let addSpanCoverage (coverage: float[]) (w: int) (x0: float) (x1: float) =
+    // Keep intersections and edge lengths in device coordinates even when
+    // writing a tight glyph mask. Translating before sampling changes rounding.
+    let private addSpanCoverageAt left (coverage: float[]) (w: int) (x0: float) (x1: float) =
         if x1 <= x0 then () else
-        let sx = max 0.0 x0
-        let ex = min (float w) x1
+        let sx = max (float left) x0
+        let ex = min (float (left + w)) x1
         if ex <= sx then () else
-        let pxStart = int sx
-        let pxEnd = int (ex - 1e-10) |> max pxStart |> min (w - 1)
+        let pxStart = int sx - left
+        let pxEnd = (int (ex - 1e-10) - left) |> max pxStart |> min (w - 1)
         if pxStart >= w then () else
         if pxStart = pxEnd then
             coverage.[pxStart] <- coverage.[pxStart] + (ex - sx)
         else
-            coverage.[pxStart] <- coverage.[pxStart] + (float (pxStart + 1) - sx)
+            coverage.[pxStart] <- coverage.[pxStart] + (float (left + pxStart + 1) - sx)
             for x = pxStart + 1 to pxEnd - 1 do
                 coverage.[x] <- coverage.[x] + 1.0
             if pxEnd < w then
-                coverage.[pxEnd] <- coverage.[pxEnd] + (ex - float pxEnd)
+                coverage.[pxEnd] <- coverage.[pxEnd] + (ex - float (left + pxEnd))
+
+    let addSpanCoverage coverage w x0 x1 = addSpanCoverageAt 0 coverage w x0 x1
 
     // Glyph masks remain geometric coverage. Estimate the opposite background
     // from the unpremultiplied foreground, then invert the encoded-space blend
@@ -1325,17 +1329,17 @@ module Raster =
     let internal fillGlyphAA fb contours paint samples =
         scanlinePaintAA true fb contours paint samples NonZero
 
-    let buildClipMaskAA (w: int) (h: int) (contours: (float * float) list list) (samples: int) (fillRule: FillRule) : byte[] =
+    let private buildMaskAA left top (w: int) (h: int) (contours: (float * float) list list) (samples: int) (fillRule: FillRule) : byte[] =
         let mask = Array.zeroCreate (w * h)
-        let mutable minY = h
+        let mutable minY = top + h
         let mutable maxY = 0
         for contour in contours do
             for (_, y) in contour do
                 let iy = int y
                 if iy < minY then minY <- iy
                 if iy > maxY then maxY <- iy
-        minY <- max 0 minY
-        maxY <- min (h - 1) maxY
+        minY <- max top minY
+        maxY <- min (top + h - 1) maxY
         let n = max 1 samples
         let coverage = Array.zeroCreate<float> w
         match fillRule with
@@ -1358,11 +1362,11 @@ module Raster =
                     sortXs xs
                     let mutable j = 0
                     while j + 1 < xs.Count do
-                        addSpanCoverage coverage w xs.[j] xs.[j + 1]
+                        addSpanCoverageAt left coverage w xs.[j] xs.[j + 1]
                         j <- j + 2
                 for x = 0 to w - 1 do
                     if coverage.[x] > 0.0 then
-                        mask.[row * w + x] <- byte (min 255.0 (255.0 * min 1.0 (coverage.[x] / float n)))
+                        mask.[(row - top) * w + x] <- byte (min 255.0 (255.0 * min 1.0 (coverage.[x] / float n)))
         | NonZero ->
             let crossings = ResizeArray<float * int>()
             for row = minY to maxY do
@@ -1395,14 +1399,17 @@ module Raster =
                                 let (xh2, d2) = crossings.[j]
                                 winding <- winding + d2
                                 if winding = 0 then
-                                    addSpanCoverage coverage w spanStart xh2
+                                    addSpanCoverageAt left coverage w spanStart xh2
                                 j <- j + 1
                         else
                             j <- j + 1
                 for x = 0 to w - 1 do
                     if coverage.[x] > 0.0 then
-                        mask.[row * w + x] <- byte (min 255.0 (255.0 * min 1.0 (coverage.[x] / float n)))
+                        mask.[(row - top) * w + x] <- byte (min 255.0 (255.0 * min 1.0 (coverage.[x] / float n)))
         mask
+
+    let buildClipMaskAA w h contours samples fillRule =
+        buildMaskAA 0 0 w h contours samples fillRule
 
     // ── Glyph bitmap cache ──
 
@@ -1465,6 +1472,20 @@ module Raster =
                 Some bmp
 #else
     let private glyphBitmapCache = Dictionary<GlyphBitmapKey, GlyphBitmap>()
+    // The outline path adds the run origin before the matrix translation.
+    // Keep both, not just their sum or fractional part, for bit-exact replay.
+    [<Struct>]
+    type private FractionalGlyphKey =
+        { FontId: int; Glyph: int; Size: float; Samples: int
+          X: float; Y: float; DX: float; DY: float; Width: int; Height: int }
+
+    let private fractionalGlyphs = Dictionary<FractionalGlyphKey, GlyphBitmap>()
+    let mutable private fractionalBytes = 0
+
+    let private clearFractionalGlyphs () =
+        fractionalGlyphs.Clear()
+        fractionalBytes <- 0
+
     let mutable private glyphCacheTotalBytes = 0
     let private glyphCacheBudget = 4 * 1024 * 1024 // 4 MB
     // Guards the cache dict + byte counter: rendering can happen on more than one
@@ -1585,6 +1606,7 @@ module Raster =
 
     let clearGlyphBitmapCache () =
         lock glyphCacheLock (fun () ->
+            clearFractionalGlyphs ()
             glyphBitmapCache.Clear()
             glyphCacheTotalBytes <- 0)
 #endif
@@ -2737,6 +2759,47 @@ module Raster =
                 let sc = applyOpacity source (opacity * maskAlpha)
                 if Pixel.a sc > 0uy then dp.[i] <- blendWithMode mode sc backdrop
 
+#if !RBT
+    let private drawFractionalGlyph (fb: Framebuffer) (m: Matrix3x2) samples (run: Text.GlyphRun) glyph x y paint =
+        let key =
+            { FontId = Text.fontId run.Font; Glyph = glyph; Size = run.FontSize; Samples = samples
+              X = x; Y = y; DX = m.DX; DY = m.DY; Width = fb.W; Height = fb.H }
+        let blit bmp =
+            match paint with
+            | Solid c -> blitGlyphSolid fb bmp 0 0 c
+            | _ -> blitGlyphPaint fb bmp 0 0 paint
+        match lock glyphCacheLock (fun () -> fractionalGlyphs.TryGetValue key) with
+        | true, bmp -> blit bmp
+        | _ ->
+            let outline = Text.glyphOutline run.Font glyph
+            if not outline.IsEmpty then
+                let scale = run.FontSize / Text.unitsPerEm run.Font
+                let contours =
+                    outline |> List.map (Text.translatePathSeg x y scale >> transformPathSeg m)
+                            |> flattenPath |> darkenGlyph run.FontSize
+                let mutable left, top = fb.W, fb.H
+                let mutable right, bottom = 0, 0
+                for contour in contours do
+                    for px, py in contour do
+                        left <- min left (int (floor px))
+                        top <- min top (int (floor py))
+                        right <- max right (int (ceil px))
+                        bottom <- max bottom (int (ceil py))
+                left <- max 0 left
+                top <- max 0 top
+                let w, h = min fb.W right - left, min fb.H bottom - top
+                if w > 512 || h > 512 then fillGlyphAA fb contours paint samples
+                elif w > 0 && h > 0 then
+                    let alpha = buildMaskAA left top w h contours samples NonZero
+                    let bmp = { Alpha = alpha; W = w; H = h; BearingX = left; BearingY = top; ByteSize = alpha.Length }
+                    lock glyphCacheLock (fun () ->
+                        // Bound key and object overhead independently of coverage bytes.
+                        if fractionalGlyphs.Count >= 8192 || fractionalBytes + bmp.ByteSize > glyphCacheBudget then
+                            clearFractionalGlyphs ()
+                        if fractionalGlyphs.TryAdd(key, bmp) then fractionalBytes <- fractionalBytes + bmp.ByteSize)
+                    blit bmp
+#endif
+
     let private drawGlyphs (fb: Framebuffer) (m: Matrix3x2) aaSamples (origin: Vec2) (runs: Text.GlyphRun list) paint =
         let ox, oy = float origin.X, float origin.Y
         let paint' = transformPaint m paint
@@ -2756,6 +2819,7 @@ module Raster =
             let useBitmapCache = isPureTranslation m && exactBitmapSize && ppem >= 1 && ppem <= 128
 #if !RBT
             let deviceSize = run.FontSize * sqrt (m.M21 * m.M21 + m.M22 * m.M22)
+            let cacheFractional = not exactBitmapSize && isPureTranslation m && ppem >= 1 && ppem <= 128
 #endif
             for g in run.Glyphs do
                 if useBitmapCache then
@@ -2771,6 +2835,10 @@ module Raster =
                         | Solid c -> blitGlyphSolid fb bmp dstX dstY c
                         | _ -> blitGlyphPaint fb bmp dstX dstY paint'
                     | None -> ()
+#if !RBT
+                elif cacheFractional then
+                    drawFractionalGlyph fb m cacheSamples run g.GlyphId (ox + g.X) (oy + g.Y) paint'
+#endif
                 else
                     match Text.tryGlyphBitmap run.Font g.GlyphId ppem with
                     | Some bmp ->
