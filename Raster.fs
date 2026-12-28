@@ -2816,6 +2816,46 @@ module Raster =
                         fb.Px.[i] <- blendPx src fb.Px.[i]
 #endif
 
+    let private rasterShadow w h radius color inset shifted original =
+        let pixels = Array.zeroCreate<uint32> (w * h)
+        scanlineFill (Framebuffer.ofArray pixels w h) (flattenPath shifted) color EvenOdd
+        blurInPlace pixels w h radius
+        let mask = buildClipMask w h (flattenPath original) EvenOdd
+        for i = 0 to pixels.Length - 1 do
+            if (mask.[i] > 0uy) <> inset then pixels.[i] <- 0u
+        pixels
+
+#if !RBT
+    // Both paths are in crop-local device coordinates. Integral scroll can
+    // reuse the result, but a changed subpixel phase or clipped edge cannot.
+    type private ShadowKey = int * int * int * Color * bool * PathSeg list * PathSeg list
+    let private shadowCache =
+        new System.Threading.ThreadLocal<ResizeArray<ShadowKey * uint32[]>>(fun () -> ResizeArray())
+
+    let private shadowPixels w h radius color inset shifted original =
+        // Limit each thread to eight shadows and 8 MiB of pixel storage.
+        if radius <= 0 || w * h > 524288 then rasterShadow w h radius color inset shifted original
+        else
+            let cache = shadowCache.Value
+            let key = w, h, radius, color, inset, shifted, original
+            let mutable hit = -1
+            let mutable total = w * h
+            let mutable i = 0
+            while hit < 0 && i < cache.Count do
+                let prev, pixels = cache.[i]
+                if prev = key then hit <- i
+                total <- total + pixels.Length
+                i <- i + 1
+            if hit >= 0 then snd cache.[hit]
+            else
+                while cache.Count >= 8 || total > 2097152 do
+                    total <- total - (snd cache.[0]).Length
+                    cache.RemoveAt 0
+                let pixels = rasterShadow w h radius color inset shifted original
+                cache.Add(key, pixels)
+                pixels
+#endif
+
     let rec dispatchWithTransform (fb: Framebuffer) (m: Matrix3x2) (cmd: Cmd) =
         let isIdentity (m: Matrix3x2) =
             m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0 && m.DX = 0.0 && m.DY = 0.0
@@ -2933,6 +2973,7 @@ module Raster =
                                     spx.[iy * src.W + ix]
                             let index = y * fb.W + x
                             dpx.[index] <- blendPx pixel dpx.[index]
+        | BoxShadow (_, _, _, _, _, color, _, _) when color.A = 0uy -> ()
         | BoxShadow (r, offsetX, offsetY, blurRadius, spread, color, inset, cornerRadius) ->
             let spreadF = float spread
             let shadowRect =
@@ -2969,29 +3010,22 @@ module Raster =
                 let cropW = cropX1 - cropX0
                 let cropH = cropY1 - cropY0
                 if cropW > 0 && cropH > 0 then
-                    let blurred = Array.zeroCreate<uint32> (cropW * cropH)
-                    let shadowContours =
-                        shiftedShadowPath
-                        |> List.map (translatePathSeg (float -cropX0) (float -cropY0))
-                        |> flattenPath
-                    scanlineFill (Framebuffer.ofArray blurred cropW cropH) shadowContours color EvenOdd
-                    blurInPlace blurred cropW cropH blurRadius
-                    let origContours =
-                        origPath
-                        |> List.map (translatePathSeg (float -cropX0) (float -cropY0))
-                        |> flattenPath
-                    let mask = buildClipMask cropW cropH origContours EvenOdd
+                    let local = translatePathSeg (float -cropX0) (float -cropY0)
+                    let shifted = List.map local shiftedShadowPath
+                    let original = List.map local origPath
+#if RBT
+                    let pixels = rasterShadow cropW cropH blurRadius color inset shifted original
+#else
+                    let pixels = shadowPixels cropW cropH blurRadius color inset shifted original
+#endif
                     let fpx = fb.Pixels
                     for y = 0 to cropH - 1 do
                         let srcRow = y * cropW
                         let dstRow = (cropY0 + y) * fb.W + cropX0
                         for x = 0 to cropW - 1 do
-                            let sc = blurred.[srcRow + x]
+                            let sc = pixels.[srcRow + x]
                             if Pixel.a sc > 0uy then
-                                let inside = mask.[srcRow + x] > 0uy
-                                let draw = if inset then inside else not inside
-                                if draw then
-                                    fpx.[dstRow + x] <- blendPx sc fpx.[dstRow + x]
+                                fpx.[dstRow + x] <- blendPx sc fpx.[dstRow + x]
         | DrawBorder (r, top, right, bottom, left, tl, tr, br, bl) ->
             let x0 = float r.Pos.X
             let y0 = float r.Pos.Y

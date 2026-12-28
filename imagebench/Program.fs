@@ -47,10 +47,32 @@ let private checkBackdrop () =
         Raster.dispatchWithTransform target Matrix3x2.identity (BackdropFilter(path, EvenOdd, [Custom capture], []))
         if shape <> Some (w,h) then failwith "custom pass did not receive the whole frame"
 
+let private checkShadowReuse () =
+    let draw background offset a inset radius blur =
+        let fb = Framebuffer.create 124 100 background
+        let shadow = BoxShadow(rect 13.25 18. 69. 43., 2., 3., blur, 0.<px>,
+                               Color.rgba 17uy 73uy 121uy a, inset, Some (radius * 1.<px>))
+        Raster.dispatchWithTransform fb (Matrix3x2.translate 0. offset) shadow
+        Framebuffer.snapshot fb
+    for offset, a, inset, radius, blur in
+        [ 0.,97uy,false,4.,3; 5.,97uy,false,4.,3; 5.75,97uy,false,4.,3
+          5.,97uy,true,4.,3; 5.,97uy,false,6.,3; 5.,21uy,false,4.,3
+          -14.,97uy,false,4.,3; 40.,97uy,false,4.,3; 5.,97uy,false,4.,5 ] do
+        // Fresh thread = cold cache. A hit must still composite onto today's backdrop.
+        let mutable expected = [||]
+        let cold = System.Threading.Thread(fun () -> expected <- draw Color.red offset a inset radius blur)
+        cold.Start()
+        cold.Join()
+        draw Color.white offset a inset radius blur |> ignore
+        if draw Color.red offset a inset radius blur <> expected then
+            failwithf "shadow reuse offset=%g alpha=%d inset=%b radius=%g blur=%d" offset a inset radius blur
+
 [<EntryPoint>]
 let main args =
     let useGl = args |> Array.contains "--gl"
     if not useGl then
+        checkShadowReuse ()
+        printfn "shadow reuse: ok"
         checkBackdrop ()
         printfn "backdrop filter bounds: ok"
         checkBlit ()
