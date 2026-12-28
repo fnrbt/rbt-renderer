@@ -2139,6 +2139,36 @@ module Raster =
             | _ -> ()
         if requiresFullFrame then None else Some expansion
 
+    // A horizontal band (for example a fixed toolbar) only needs the rows
+    // reached by the filter kernels. Custom passes observe the entire surface.
+    let private filterBackdrop (fb: Framebuffer) filters (mask: byte[]) =
+        let mutable first = 0
+        let mutable last = mask.Length - 1
+        let mutable rows = fb.H
+        match filterExpansion filters with
+        | Some pad when pad >= 0 && pad < fb.H ->
+            while first <= last && mask.[first] = 0uy do first <- first + 1
+            while last >= first && mask.[last] = 0uy do last <- last - 1
+            if first <= last then
+                let top = max 0 (first / fb.W - pad)
+                let bottom = min (fb.H - 1) (last / fb.W + pad)
+                rows <- bottom - top + 1
+                first <- top * fb.W
+                last <- (bottom + 1) * fb.W - 1
+            else rows <- 0
+        | _ -> ()
+        if rows > 0 then
+            let snapshot =
+                if rows = fb.H then Framebuffer.snapshot fb
+                else
+                    let crop = Array.zeroCreate<uint32> (fb.W * rows)
+                    Framebuffer.blit fb first (Framebuffer.ofArray crop fb.W rows) 0 crop.Length
+                    crop
+            let filtered = applyFilters fb.W rows filters snapshot
+            let pixels = fb.Pixels
+            for i = first to last do
+                if mask.[i] > 0uy then pixels.[i] <- filtered.[i - first]
+
     let private compositeFilteredLayer (fb: Framebuffer) (filters: Filter list) (tmp: Framebuffer) =
         let fpx = fb.Pixels
         match filterExpansion filters, tryAlphaBounds tmp with
@@ -3070,13 +3100,7 @@ module Raster =
             let clipPath' = clipPath |> List.map (transformPathSeg m)
             let contours = flattenPath clipPath'
             let mask = buildClipMask fb.W fb.H contours fillRule
-            // Apply filters to a copy of current FB within the clipped region
-            let snapshot : uint32[] = Framebuffer.snapshot fb
-            let filtered = applyFilters fb.W fb.H filters snapshot
-            let fpx = fb.Pixels
-            for i = 0 to fb.Px.Length - 1 do
-                if mask.[i] > 0uy then
-                    fpx.[i] <- filtered.[i]
+            filterBackdrop fb filters mask
             // Draw children on top
             cmds |> List.iter (dispatchWithTransform fb m)
         | Group3D (xform, opacity, cmds) ->
@@ -3400,7 +3424,8 @@ module Raster =
                     let tpx = tmp.Pixels
                     let fpx = fb.Pixels
                     for i = 0 to fb.Px.Length - 1 do
-                        if mask.[i] > 0uy then
+                        if mask.[i] = 255uy then fpx.[i] <- tpx.[i]
+                        elif mask.[i] > 0uy then
                             let coverage = int mask.[i]
                             let source = Pixel.toColor tpx.[i]
                             let original = Pixel.toColor fpx.[i]

@@ -27,10 +27,32 @@ let private checkBlit () =
                 Raster.dispatchWithTransform dst (Matrix3x2.translate x y) (Blit(src, vec2 0. 0., opacity))
                 if actual <> expected then failwithf "blit shared=%b offset=%g,%g opacity=%g" shared x y opacity
 
+let private checkBackdrop () =
+    let w, h = 29, 73
+    let pixels = Array.init (w*h) (fun i -> if i % 7 = 0 then 0u else 0xff000000u ||| uint32 (i * 4093))
+    for y in [-20.; -2.5; 28.25; 68.] do
+        let path = [MoveTo(vec2 0. y); LineTo(vec2 25. (y+2.)); LineTo(vec2 12. (y+9.)); Close]
+        let mask = Raster.buildClipMask w h (Raster.flattenPath path) EvenOdd
+        for filters in [[Blur 3; Brightness 0.8; Blur 1]; [DropShadow(2., -4., 2, Color.red)]; [Invert 0.25]] do
+            let filtered = Raster.applyFilters w h filters (Array.copy pixels)
+            let actual = Array.copy pixels
+            let fb = Framebuffer.ofArray actual w h
+            Raster.dispatchWithTransform fb Matrix3x2.identity (BackdropFilter(path, EvenOdd, filters, []))
+            for i = 0 to actual.Length - 1 do
+                let expected = if mask.[i] = 0uy then pixels.[i] else filtered.[i]
+                if actual.[i] <> expected then failwithf "backdrop y=%g pixel %d: %A" y i filters
+        let mutable shape = None
+        let capture width height image = shape <- Some (width,height); image
+        let target = Framebuffer.ofArray (Array.copy pixels) w h
+        Raster.dispatchWithTransform target Matrix3x2.identity (BackdropFilter(path, EvenOdd, [Custom capture], []))
+        if shape <> Some (w,h) then failwith "custom pass did not receive the whole frame"
+
 [<EntryPoint>]
 let main args =
     let useGl = args |> Array.contains "--gl"
     if not useGl then
+        checkBackdrop ()
+        printfn "backdrop filter bounds: ok"
         checkBlit ()
         printfn "clipped blit: ok"
         ScanlineRegression.run ()
