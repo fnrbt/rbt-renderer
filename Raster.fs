@@ -3127,19 +3127,30 @@ module Raster =
             let dp = Matrix3x2.transformVec2 m dstPos
             let dx = int (float dp.X)
             let dy = int (float dp.Y)
-            let spx = src.Pixels
-            let fpx = fb.Pixels
-            for sy = 0 to src.H - 1 do
-                let ty = dy + sy
-                if ty >= 0 && ty < fb.H then
-                    for sx = 0 to src.W - 1 do
-                        let tx = dx + sx
-                        if tx >= 0 && tx < fb.W then
-                            let sc = spx.[sy * src.W + sx]
-                            if Pixel.a sc > 0uy then
-                                let sc' = applyOpacity sc opacity
-                                let i = ty * fb.W + tx
-                                fpx.[i] <- blendPx sc' fpx.[i]
+            // Reject before negating the offsets (including Int32.MinValue).
+            // Keep forward pixel order: the source and destination can overlap.
+            if dx > -src.W && dx < fb.W && dy > -src.H && dy < fb.H then
+                let sx = max 0 -dx
+                let tx = max 0 dx
+                let width = min (src.W - sx) (fb.W - tx)
+                let sy = max 0 -dy
+                let ty = max 0 dy
+                let height = min (src.H - sy) (fb.H - ty)
+                let spx = src.Pixels
+                let fpx = fb.Pixels
+                for row = 0 to height - 1 do
+                    let s = (row + sy) * src.W + sx
+                    let d = (row + ty) * fb.W + tx
+                    if opacity = 1.0 then
+                        for x = 0 to width - 1 do
+                            let p = spx.[s + x]
+                            if Pixel.a p <> 0uy then
+                                fpx.[d + x] <- blendPx p fpx.[d + x]
+                    else
+                        for x = 0 to width - 1 do
+                            let p = spx.[s + x]
+                            if Pixel.a p <> 0uy then
+                                fpx.[d + x] <- blendPx (applyOpacity p opacity) fpx.[d + x]
         | BlitExternalTexture _ ->
             // EGLImage/dmabuf textures live in GPU memory; the software backend has
             // no GL context to sample them. Skipped (e.g. headless PNG screenshots of
