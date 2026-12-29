@@ -27,6 +27,19 @@ let private checkBlit () =
                 Raster.dispatchWithTransform dst (Matrix3x2.translate x y) (Blit(src, vec2 0. 0., opacity))
                 if actual <> expected then failwithf "blit shared=%b offset=%g,%g opacity=%g" shared x y opacity
 
+let private checkImageSampling () =
+    // Texel centers and fractional samples share a row. Truncating only
+    // after both interpolations would produce a different center pixel.
+    let src = Framebuffer.ofArray [|0xff010000u; 0xff020000u; 0xff040000u; 0xff050000u|] 2 2
+    let dst = Framebuffer.create 4 3 Color.blue
+    Raster.dispatchWithTransform dst (Matrix3x2.translate 0.25 0.25)
+        (DrawImage(src, rect 0.25 0.25 1.5 1.5, rect -0.25 -0.25 3. 3., true))
+    let expected =
+        [| 0xff010000u; 0xff010000u; 0xff020000u; 0xff0000ffu
+           0xff020000u; 0xff020000u; 0xff030000u; 0xff0000ffu
+           0xff040000u; 0xff040000u; 0xff050000u; 0xff0000ffu |]
+    if Framebuffer.snapshot dst <> expected then failwith "bilinear image sampling"
+
 let private checkBlur () =
     let random = System.Random 427
     for w,h,r in [1,1,0; 1,7,12; 9,1,2; 29,17,3; 33,21,8; 32,6,0; 65,9,127; 64,4,128; 5,3,257] do
@@ -115,6 +128,8 @@ let main args =
         printfn "backdrop filter bounds: ok"
         checkBlit ()
         printfn "clipped blit: ok"
+        checkImageSampling ()
+        printfn "image sampling: ok"
         ScanlineRegression.run ()
         printfn "scanline coverage: ok"
         ComponentSparseRegression.run ()

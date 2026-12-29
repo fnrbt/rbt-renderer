@@ -340,26 +340,39 @@ module Raster =
                 let toByte (v: float) = byte (max 0.0 (min 255.0 (v + 0.5)))
                 Pixel.pack (toByte pb) (toByte pg) (toByte pr) (byte (max 0.0 (min 255.0 (pa * 255.0 + 0.5))))
 
+    let inline private clampIndex (maxIndex: int) (value: int) =
+        if value < 0 then 0
+        elif value > maxIndex then maxIndex
+        else value
+
     let sampleBilinear (src: Framebuffer) (u: float) (v: float) : uint32 =
         let x0 = int (floor u)
         let y0 = int (floor v)
-        let x1 = x0 + 1
-        let y1 = y0 + 1
         let fx = u - float x0
         let fy = v - float y0
-        let clampX x = max 0 (min (src.W - 1) x)
-        let clampY y = max 0 (min (src.H - 1) y)
+        let left = clampIndex (src.W - 1) x0
+        let top = clampIndex (src.H - 1) y0 * src.W
         let spx = src.Pixels
-        let c00 = spx.[clampY y0 * src.W + clampX x0]
-        let c10 = spx.[clampY y0 * src.W + clampX x1]
-        let c01 = spx.[clampY y1 * src.W + clampX x0]
-        let c11 = spx.[clampY y1 * src.W + clampX x1]
-        let lerp (a: byte) (b: byte) (t: float) = float a + (float b - float a) * t
-        let r = lerp (byte (lerp (Pixel.r c00) (Pixel.r c10) fx)) (byte (lerp (Pixel.r c01) (Pixel.r c11) fx)) fy
-        let g = lerp (byte (lerp (Pixel.g c00) (Pixel.g c10) fx)) (byte (lerp (Pixel.g c01) (Pixel.g c11) fx)) fy
-        let b = lerp (byte (lerp (Pixel.b c00) (Pixel.b c10) fx)) (byte (lerp (Pixel.b c01) (Pixel.b c11) fx)) fy
-        let a = lerp (byte (lerp (Pixel.a c00) (Pixel.a c10) fx)) (byte (lerp (Pixel.a c01) (Pixel.a c11) fx)) fy
-        Pixel.pack (byte (max 0.0 (min 255.0 b))) (byte (max 0.0 (min 255.0 g))) (byte (max 0.0 (min 255.0 r))) (byte (max 0.0 (min 255.0 a)))
+        let c00 = spx.[top + left]
+        // Test the actual sample rather than assuming a 1:1 transform maps
+        // exactly to texel centers after division and rescaling.
+        if fx = 0.0 && fy = 0.0 then c00
+        else
+            let right = clampIndex (src.W - 1) (x0 + 1)
+            let bottom = clampIndex (src.H - 1) (y0 + 1) * src.W
+            let c10 = spx.[top + right]
+            let c01 = spx.[bottom + left]
+            let c11 = spx.[bottom + right]
+            let inline lerp (a: byte) (b: byte) t = float a + (float b - float a) * t
+            // Truncate each horizontal interpolation before mixing the rows.
+            let inline channel a b c d =
+                let v = lerp (byte (lerp a b fx)) (byte (lerp c d fx)) fy
+                byte (max 0.0 (min 255.0 v))
+            Pixel.pack
+                (channel (Pixel.b c00) (Pixel.b c10) (Pixel.b c01) (Pixel.b c11))
+                (channel (Pixel.g c00) (Pixel.g c10) (Pixel.g c01) (Pixel.g c11))
+                (channel (Pixel.r c00) (Pixel.r c10) (Pixel.r c01) (Pixel.r c11))
+                (channel (Pixel.a c00) (Pixel.a c10) (Pixel.a c01) (Pixel.a c11))
 
     let samplePaintAt (paint: Paint) (x: int) (y: int) =
         match paint with
@@ -2192,32 +2205,6 @@ module Raster =
         let y = int (round v) |> max 0 |> min (src.H - 1)
         src.Pixels.[y * src.W + x]
 
-    let inline private clampIndex (maxIndex: int) (value: int) =
-        if value < 0 then 0
-        elif value > maxIndex then maxIndex
-        else value
-
-    let inline private lerpByte (a: byte) (b: byte) (t: float) =
-        float a + (float b - float a) * t
-
-    let inline private clampByte (value: float) =
-        byte (max 0.0 (min 255.0 value))
-
-    let inline private bilinearPx (c00: uint32) (c10: uint32) (c01: uint32) (c11: uint32) (fx: float) (fy: float) =
-        let r0 = byte (lerpByte (Pixel.r c00) (Pixel.r c10) fx)
-        let r1 = byte (lerpByte (Pixel.r c01) (Pixel.r c11) fx)
-        let g0 = byte (lerpByte (Pixel.g c00) (Pixel.g c10) fx)
-        let g1 = byte (lerpByte (Pixel.g c01) (Pixel.g c11) fx)
-        let b0 = byte (lerpByte (Pixel.b c00) (Pixel.b c10) fx)
-        let b1 = byte (lerpByte (Pixel.b c01) (Pixel.b c11) fx)
-        let a0 = byte (lerpByte (Pixel.a c00) (Pixel.a c10) fx)
-        let a1 = byte (lerpByte (Pixel.a c01) (Pixel.a c11) fx)
-        Pixel.pack
-            (clampByte (lerpByte b0 b1 fy))
-            (clampByte (lerpByte g0 g1 fy))
-            (clampByte (lerpByte r0 r1 fy))
-            (clampByte (lerpByte a0 a1 fy))
-
     // ── Path Boolean Operations (Weiler-Atherton simplified) ──
 
     let segmentIntersect (a0x, a0y) (a1x, a1y) (b0x, b0y) (b1x, b1y) =
@@ -2920,9 +2907,16 @@ module Raster =
                 let spx = src.Pixels
                 let dpx = fb.Pixels
                 for y = y0 to y1 - 1 do
+                    // Scalar transformVec2: avoid two records per pixel and
+                    // keep the original operation order at texel boundaries.
+                    let py = float y + 0.5
+                    let rowX = inv.M21 * py
+                    let rowY = inv.M22 * py
+                    let row = y * fb.W
                     for x = x0 to x1 - 1 do
-                        let p = Matrix3x2.transformVec2 inv (vec2 (float x + 0.5) (float y + 0.5))
-                        let u, v = (float p.X - dx) / dw, (float p.Y - dy) / dh
+                        let px = float x + 0.5
+                        let u = (inv.M11 * px + rowX + inv.DX - dx) / dw
+                        let v = (inv.M12 * px + rowY + inv.DY - dy) / dh
                         if u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0 then
                             let sampleX, sampleY = sx + u * sw, sy + v * sh
                             let pixel =
@@ -2931,7 +2925,7 @@ module Raster =
                                     let ix = clampIndex (src.W - 1) (int (floor sampleX))
                                     let iy = clampIndex (src.H - 1) (int (floor sampleY))
                                     spx.[iy * src.W + ix]
-                            let index = y * fb.W + x
+                            let index = row + x
                             dpx.[index] <- blendPx pixel dpx.[index]
         | BoxShadow _ -> drawShadow fb m None cmd
         | DrawBorder (r, top, right, bottom, left, tl, tr, br, bl) ->
