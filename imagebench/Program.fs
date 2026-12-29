@@ -6,11 +6,12 @@ open Rbt.Renderer
 // rightward self-blit where copying the whole span would change the result.
 let private checkBlit () =
     for shared in [false; true] do
-        let w, h = 17, 9
-        let sw, sh = if shared then w,h else 11,13
+        // Wide enough for whole vectors of mixed alpha plus a scalar tail.
+        let w, h = 37, 9
+        let sw, sh = if shared then w,h else 29,13
         let source = Array.init (sw * sh) (fun i ->
             [| 0x000000ffu; 0xff327132u; 0xffaabbccu; 0x7f401100u |].[i % 4] + uint32 (i % 7))
-        for x,y in [-11.,0.; -3.4,-1.8; 0.,0.; 1.1,0.; 0.,1.; 16.,8.; 17.,0.; -2147483648.,0.] do
+        for x,y in [float -sw,0.; -3.4,-1.8; 0.,0.; 1.1,0.; 0.,1.; 36.,8.; 37.,0.; -2147483648.,0.] do
             for opacity in [0.; 0.65; 1.] do
                 let expected = if shared then Array.copy source else Array.create (w*h) 0xff555555u
                 let actual = Array.copy expected
@@ -39,6 +40,49 @@ let private checkImageSampling () =
            0xff020000u; 0xff020000u; 0xff030000u; 0xff0000ffu
            0xff040000u; 0xff040000u; 0xff050000u; 0xff0000ffu |]
     if Framebuffer.snapshot dst <> expected then failwith "bilinear image sampling"
+
+let private checkRetainedScroll () =
+    // Large enough to keep sampled rows between draws. Neither the source,
+    // edited in place, nor the new backdrop of each draw may show stale pixels.
+    let w, h, sw, sh = 256, 260, 65, 100
+    let texel i =
+        let a = [| 0u; 255u; 128u; 77u |].[i % 4]
+        let channel k = uint32 (i * k % 256) * a / 255u
+        Pixel.pack (byte (channel 101)) (byte (channel 31)) (byte (channel 7)) (byte a)
+    let source = Array.init (sw * sh) texel
+    let src = Framebuffer.ofArray source sw sh
+    for step, offset in List.indexed [0; 0; -3; -3; -17; -40; -2] do
+        if step > 0 then
+            for x = 0 to sw - 1 do source.[(20 + step) * sw + x] <- texel (x + step)
+        let backdrop = [| 0xff204060u; 0xffffffffu; 0x80402010u |].[step % 3]
+        let actual = Array.create (w * h) backdrop
+        Raster.dispatchWithTransform (Framebuffer.ofArray actual w h) (Matrix3x2.translate 0. (float offset))
+            (DrawImage(src, rect 0.25 0. 64.5 100., rect 0. 0. 256. 300., true))
+        for i = 0 to actual.Length - 1 do
+            // Columns run past both edges; every third row is near a texel center.
+            let u = 0.25 + (float (i % w) + 0.5) / 256. * 64.5 - 0.5
+            let v = (float (i / w) + 0.5 - float offset) / 300. * 100. - 0.5
+            let expected = Pixel.blend (Raster.sampleBilinear src u v) backdrop
+            if actual.[i] <> expected then
+                failwithf "retained scroll step=%d pixel %d,%d: %08X, expected %08X" step (i % w) (i / w) actual.[i] expected
+
+let private checkAliasedClip () =
+    // A full-width clip can draw in place, but not when it reads its target.
+    // Moving distinct opaque pixels right and down in place would smear them.
+    let w, h = 37, 12
+    let original = Array.init (w * h) (fun i -> 0xff000000u ||| uint32 (i * 4093))
+    let clip = [MoveTo(vec2 0. 2.); LineTo(vec2 37. 2.); LineTo(vec2 37. 10.); LineTo(vec2 0. 10.); Close]
+    let expected = Array.init (w * h) (fun i ->
+        let x, y = i % w, i / w
+        if x > 0 && y >= 2 && y < 10 then original.[i - w - 1] else original.[i])
+    for image in [false; true] do
+        let actual = Array.copy original
+        let fb = Framebuffer.ofArray actual w h
+        let cmd =
+            if image then DrawImage(fb, rect 0. 0. 37. 12., rect 1. 1. 37. 12., false)
+            else Blit(fb, vec2 1. 1., 1.)
+        Raster.dispatchWithTransformAA fb Matrix3x2.identity 4 (Clip(clip, EvenOdd, [cmd]))
+        if actual <> expected then failwithf "aliased full-width clip image=%b" image
 
 let private checkBlur () =
     let random = System.Random 427
@@ -130,6 +174,10 @@ let main args =
         printfn "clipped blit: ok"
         checkImageSampling ()
         printfn "image sampling: ok"
+        checkRetainedScroll ()
+        printfn "retained image scroll: ok"
+        checkAliasedClip ()
+        printfn "aliased clip: ok"
         ScanlineRegression.run ()
         printfn "scanline coverage: ok"
         ComponentSparseRegression.run ()

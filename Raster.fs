@@ -510,6 +510,70 @@ module Raster =
                 tail <- blocks.Length * System.Numerics.Vector<uint32>.Count
             for x = tail to row.Length - 1 do
                 row.[x] <- blendPx src row.[x]
+
+    let private pixelsOverlap (a: System.Span<uint32>) (b: System.Span<uint32>) : bool =
+        let a : System.ReadOnlySpan<uint32> = System.Span<uint32>.op_Implicit a
+        let b : System.ReadOnlySpan<uint32> = System.Span<uint32>.op_Implicit b
+        System.MemoryExtensions.Overlaps<uint32>(a, b)
+
+    let private samePixels (a: System.Span<uint32>) (b: System.Span<uint32>) : bool =
+        let a : System.ReadOnlySpan<uint32> = System.Span<uint32>.op_Implicit a
+        let b : System.ReadOnlySpan<uint32> = System.Span<uint32>.op_Implicit b
+        System.MemoryExtensions.SequenceEqual<uint32>(a, b)
+
+    // Pixel.blend for two rows of equal length. Sources need not be
+    // premultiplied: channel sums stay 9 bits wide in 16-bit lanes and are
+    // recombined with OR, as in the scalar code. The rows must not overlap;
+    // callers check, since overlapping rows need forward pixel order.
+    let private blendRow (src: System.Span<uint32>) (dst: System.Span<uint32>) =
+        let mutable tail = 0
+        if System.Numerics.Vector.IsHardwareAccelerated
+           && src.Length >= System.Numerics.Vector<uint32>.Count then
+            let alphaMask = System.Numerics.Vector<uint32>(0xff000000u)
+            let mask = System.Numerics.Vector<uint32>(0x00ff00ffu)
+            let full = System.Numerics.Vector<uint32>(255u)
+            let bias = System.Numerics.Vector<uint16>(0x0080us)
+            let zero = System.Numerics.Vector<uint32>.Zero
+            let srcBlocks =
+                System.Runtime.InteropServices.MemoryMarshal.Cast<uint32, System.Numerics.Vector<uint32>>(src)
+            let dstBlocks =
+                System.Runtime.InteropServices.MemoryMarshal.Cast<uint32, System.Numerics.Vector<uint32>>(dst)
+            for i = 0 to srcBlocks.Length - 1 do
+                let s = srcBlocks.[i]
+                let alpha = s &&& alphaMask
+                if System.Numerics.Vector.EqualsAll<uint32>(alpha, alphaMask) then
+                    dstBlocks.[i] <- s
+                elif not (System.Numerics.Vector.EqualsAll<uint32>(alpha, zero)) then
+                    let d = dstBlocks.[i]
+                    let inv = full - (s >>> 24)
+                    let inv16 = System.Numerics.Vector.AsVectorUInt16(inv ||| (inv <<< 16))
+                    let inline scale (pair: System.Numerics.Vector<uint32>) =
+                        let biased = System.Numerics.Vector.AsVectorUInt16(pair) * inv16 + bias
+                        System.Numerics.Vector.AsVectorUInt32((biased + (biased >>> 8)) >>> 8)
+                    let rb = (s &&& mask) + scale (d &&& mask)
+                    let ag = ((s >>> 8) &&& mask) + scale ((d >>> 8) &&& mask)
+                    // Zero alpha keeps the destination even if color bits are set.
+                    let hidden = System.Numerics.Vector.Equals<uint32>(alpha, zero)
+                    dstBlocks.[i] <-
+                        System.Numerics.Vector.ConditionalSelect<uint32>(hidden, d, rb ||| (ag <<< 8))
+            tail <- srcBlocks.Length * System.Numerics.Vector<uint32>.Count
+        for x = tail to src.Length - 1 do
+            let p = src.[x]
+            if Pixel.a p <> 0uy then dst.[x] <- blendPx p dst.[x]
+
+    // blendRow for rows that may overlap. Each store must be visible to later
+    // source reads, so this goes one pixel at a time in forward order.
+    let private blendRowForward (src: System.Span<uint32>) (dst: System.Span<uint32>) =
+        // Tie the lengths together so one loop bound can cover both spans.
+        let dst = dst.Slice(0, src.Length)
+        let mutable x = 0
+        while x < src.Length do
+            let p = src.[x]
+            // Skip the store, not just the blend, for transparent pixels.
+            if p >>> 24 <> 0u then
+                let d = &dst.[x]
+                d <- blendPx p d
+            x <- x + 1
 #endif
 
     let fillRect (fb: Framebuffer) (r: Rect) (c: Color) =
@@ -1379,7 +1443,8 @@ module Raster =
                 glyphSlots.[slot] <- Some (key, bmp)
                 Some bmp
 #else
-    let private glyphBitmapCache = Dictionary<GlyphBitmapKey, GlyphBitmap>()
+    // None records a glyph without ink, such as a space.
+    let private glyphBitmapCache = Dictionary<GlyphBitmapKey, GlyphBitmap option>()
     // The outline path adds the run origin before the matrix translation.
     // Keep both, not just their sum or fractional part, for bit-exact replay.
     [<Struct>]
@@ -1509,22 +1574,27 @@ module Raster =
     let getCachedGlyphBitmap (font: Text.FontData) (glyphId: int) (ppem: int) (subX: int) (subY: int) (aaSamples: int) : GlyphBitmap option =
         let fontHash = Text.fontId font
         let key = { FontHash = fontHash; GlyphId = glyphId; Ppem = ppem; SubX = subX; SubY = subY; AaSamples = aaSamples }
-        let cached = lock glyphCacheLock (fun () -> match glyphBitmapCache.TryGetValue(key) with | true, bmp -> Some bmp | _ -> None)
+        let cached =
+            lock glyphCacheLock (fun () ->
+                let mutable glyph : GlyphBitmap option = None
+                if glyphBitmapCache.TryGetValue(key, &glyph) then ValueSome glyph else ValueNone)
         match cached with
-        | Some bmp -> Some bmp
-        | None ->
+        | ValueSome glyph -> glyph
+        | ValueNone ->
             // Rasterize outside the lock (the expensive part); a duplicate raster
             // on a race is harmless since the result is identical for a given key.
-            match rasterizeGlyphBitmap font glyphId ppem subX subY aaSamples with
-            | None -> None
-            | Some bmp ->
-                lock glyphCacheLock (fun () ->
-                    if glyphCacheTotalBytes + bmp.ByteSize > glyphCacheBudget then
+            let glyph = rasterizeGlyphBitmap font glyphId ppem subX subY aaSamples
+            // Charge empty glyphs for their entry, so they are bounded too.
+            let cost = match glyph with Some bmp -> max 1 bmp.ByteSize | None -> 256
+            lock glyphCacheLock (fun () ->
+                // Another thread may have stored, and charged for, this glyph.
+                if not (glyphBitmapCache.ContainsKey key) then
+                    if glyphCacheTotalBytes + cost > glyphCacheBudget then
                         glyphBitmapCache.Clear()
                         glyphCacheTotalBytes <- 0
-                    glyphBitmapCache.[key] <- bmp
-                    glyphCacheTotalBytes <- glyphCacheTotalBytes + bmp.ByteSize)
-                Some bmp
+                    glyphBitmapCache.[key] <- glyph
+                    glyphCacheTotalBytes <- glyphCacheTotalBytes + cost)
+            glyph
 
     let clearGlyphBitmapCache () =
         lock glyphCacheLock (fun () ->
@@ -2063,10 +2133,20 @@ module Raster =
     // buffer. Only filters whose input must survive need to copy it.
     let private blurInPlace (pixels: uint32[]) w h radius =
         if radius > 0 then
-            let scratch = Array.zeroCreate<uint32> (w * h)
-            for _pass = 1 to 3 do
-                boxBlurHInto pixels scratch w h radius
-                boxBlurVInto scratch pixels w h radius
+            let blur (scratch: uint32[]) =
+                for _pass = 1 to 3 do
+                    boxBlurHInto pixels scratch w h radius
+                    boxBlurVInto scratch pixels w h radius
+#if !RBT && !FABLE_COMPILER
+            // May be longer than w * h and hold old data. Both passes index by
+            // w and h only, and each horizontal pass writes every pixel that the
+            // vertical pass reads.
+            let scratch = System.Buffers.ArrayPool<uint32>.Shared.Rent(w * h)
+            try blur scratch
+            finally System.Buffers.ArrayPool<uint32>.Shared.Return(scratch)
+#else
+            blur (Array.zeroCreate<uint32> (w * h))
+#endif
 
     let boxBlur (px: uint32[]) (w: int) (h: int) (radius: int) =
         if radius <= 0 then px
@@ -3099,10 +3179,124 @@ module Raster =
                                     fpx.[i] <- if coverage = 255 then src else coveredPixel src dst coverage
         | _ -> invalidArg "cmd" "expected a box shadow"
 
+#if !RBT && !FABLE_COMPILER
+    // The two halves of mixBilinear, including its truncation between them.
+    let private interpolateRow (src: System.Span<uint32>) offset (lefts: int[]) (rights: int[]) (fxs: float[]) (dst: uint32[]) =
+        for i = 0 to dst.Length - 1 do
+            let left = lefts.[i]
+            if left >= 0 then
+                let fx = fxs.[i]
+                let p = src.[offset + left]
+                dst.[i] <-
+                    if fx = 0.0 then p
+                    else
+                        let q = src.[offset + rights.[i]]
+                        let inline channel (a: byte) (b: byte) = byte (float a + (float b - float a) * fx)
+                        Pixel.pack
+                            (channel (Pixel.b p) (Pixel.b q))
+                            (channel (Pixel.g p) (Pixel.g q))
+                            (channel (Pixel.r p) (Pixel.r q))
+                            (channel (Pixel.a p) (Pixel.a q))
+
+    let inline private mixRows (p: uint32) (q: uint32) (fy: float) : uint32 =
+        let inline channel (a: byte) (b: byte) =
+            byte (max 0.0 (min 255.0 (float a + (float b - float a) * fy)))
+        Pixel.pack
+            (channel (Pixel.b p) (Pixel.b q))
+            (channel (Pixel.g p) (Pixel.g q))
+            (channel (Pixel.r p) (Pixel.r q))
+            (channel (Pixel.a p) (Pixel.a q))
+
+    // The resampled rows of one image per thread, so that scrolling it samples
+    // only the rows that appear. An output row depends on its two source rows,
+    // the column coordinates and the fraction of sampleY. All are compared
+    // exactly, so the source may be mutated, moved or replaced at any time.
+    type private RetainedRows =
+        { mutable Lefts: int[]
+          mutable Rights: int[]
+          mutable Fractions: float[]
+          /// The range of source columns sampled.
+          mutable FirstColumn: int
+          mutable ColumnCount: int
+          /// sampleY for each slot, or NaN. Empty until the coordinates repeat.
+          mutable SampleYs: float[]
+          /// Per slot: the output row, then copies of its two source rows.
+          mutable Slots: uint32[] }
+
+    let private maxRetainedPixels = 3 * 1024 * 1024 // 12 MiB per thread
+    let private minRetainedArea = 256 * 256
+
+    let private retainedRows =
+        new System.Threading.ThreadLocal<RetainedRows>(fun () ->
+            { Lefts = [||]; Rights = [||]; Fractions = [||]; FirstColumn = 0; ColumnCount = 0
+              SampleYs = [||]; Slots = [||] })
+
+    let private sameItems<'T when 'T :> System.IEquatable<'T>> (a: 'T[]) (b: 'T[]) : bool =
+        System.MemoryExtensions.SequenceEqual<'T>(System.ReadOnlySpan<'T>(a), System.ReadOnlySpan<'T>(b))
+
+    // Whether to draw through the cache. The first use of a set of columns only
+    // keeps references to its coordinates, so a single draw copies no pixels.
+    // The size limits also bound those arrays; the scale limit (false for NaN)
+    // lets the caller convert device rows to int64.
+    let private prepareRetained (cache: RetainedRows) (lefts: int[]) (rights: int[]) (fxs: float[])
+                                (deviceScale: float) visibleRows =
+        let width = lefts.Length
+        if width < 64 || width > 8192 || visibleRows < 2 || visibleRows > 8192
+           || width * visibleRows < minRetainedArea
+           || not (deviceScale > 0.0 && deviceScale < 1e12) then false
+        elif not (sameItems lefts cache.Lefts && sameItems rights cache.Rights && sameItems fxs cache.Fractions) then
+            cache.Lefts <- lefts
+            cache.Rights <- rights
+            cache.Fractions <- fxs
+            cache.SampleYs <- [||]
+            false
+        elif cache.SampleYs.Length >= visibleRows then true
+        else
+            let mutable first = System.Int32.MaxValue
+            let mutable last = -1
+            for i = 0 to width - 1 do
+                if lefts.[i] >= 0 then
+                    // The right texel is 0 where texel + 1 wrapped around.
+                    first <- min first (min lefts.[i] rights.[i])
+                    last <- max last (max lefts.[i] rights.[i])
+            let columns = last - first + 1
+            if last < 0 || columns > maxRetainedPixels then false
+            else
+                let stride = width + 2 * columns
+                let count = int (min (ceil deviceScale) (float (min (2 * visibleRows) (maxRetainedPixels / stride))))
+                if count < visibleRows then false
+                else
+                    cache.FirstColumn <- first
+                    cache.ColumnCount <- columns
+                    if cache.Slots.Length < count * stride then
+                        cache.Slots <- Array.zeroCreate (count * stride)
+                    cache.SampleYs <- Array.create count nan
+                    true
+
+    // True if the slot already holds this row. Otherwise saves the source rows
+    // and clears the output; the caller sets SampleYs once it is complete.
+    let private findRetained (cache: RetainedRows) (src: System.Span<uint32>) top bottom (sampleY: float) slot =
+        let width = cache.Lefts.Length
+        let columns = cache.ColumnCount
+        let start = slot * (width + 2 * columns)
+        let above = src.Slice(top + cache.FirstColumn, columns)
+        let below = src.Slice(bottom + cache.FirstColumn, columns)
+        let savedAbove = System.Span<uint32>(cache.Slots, start + width, columns)
+        let savedBelow = System.Span<uint32>(cache.Slots, start + width + columns, columns)
+        if cache.SampleYs.[slot] = sampleY && samePixels above savedAbove && samePixels below savedBelow then true
+        else
+            cache.SampleYs.[slot] <- nan
+            above.CopyTo savedAbove
+            below.CopyTo savedBelow
+            System.Array.Clear(cache.Slots, start, width)
+            false
+#endif
+
     // Without rotation or skew, source x depends only on the column and source
     // y only on the row. The zero cross terms stay in the sums to keep the
-    // general loop's arithmetic. Only coordinates are precomputed: src may
-    // alias fb, so texels must be read as each pixel is drawn.
+    // general loop's arithmetic. Column coordinates are always precomputed.
+    // Sampled rows are reused only if src does not overlap fb; otherwise
+    // texels must be read as each pixel is drawn.
     let private drawImageAxisAligned (fb: Framebuffer) (src: Framebuffer) (inv: Matrix3x2) (srcRect: Rect) (dstRect: Rect)
                                      (smooth: bool) (x0: int) (y0: int) (x1: int) (y1: int) =
         let dx, dy = float dstRect.Pos.X, float dstRect.Pos.Y
@@ -3128,6 +3322,23 @@ module Raster =
                     fxs.[i] <- sampleX - float texel
         let spx = src.Pixels
         let dpx = fb.Pixels
+#if !RBT && !FABLE_COMPILER
+        // When magnifying vertically, consecutive rows share source rows. Keep
+        // the last two, already interpolated horizontally, for this call only.
+        // An aliased source changes while drawing and takes the direct loop.
+        let separate = smooth && not (pixelsOverlap spx dpx)
+        let reuseRows = separate && abs (inv.M22 * sh / dh) < 1.0
+        // Large images also keep finished rows between calls.
+        let cache = retainedRows.Value
+        let deviceScale = dh / abs inv.M22
+        let retain = separate && prepareRetained cache lefts rights fxs deviceScale (y1 - y0)
+        // Allocated by the first row that is not already in the cache.
+        let mutable above = Array.empty<uint32>
+        let mutable below = Array.empty<uint32>
+        // Source offsets of the rows held; -1 is empty.
+        let mutable aboveRow = -1
+        let mutable belowRow = -1
+#endif
         for y = y0 to y1 - 1 do
             let py = float y + 0.5
             let v = (inv.M12 * 0.5 + inv.M22 * py + inv.DY - dy) / dh
@@ -3136,9 +3347,44 @@ module Raster =
                 let texel = int (floor sampleY)
                 let top = clampIndex (src.H - 1) texel * src.W
                 let row = y * fb.W + x0
+                let fy = sampleY - float texel
+                let bottom = clampIndex (src.H - 1) (texel + 1) * src.W
+#if !RBT && !FABLE_COMPILER
+                // Consecutive device rows of the image take consecutive slots.
+                let slot = if retain then int (int64 (v * deviceScale) % int64 cache.SampleYs.Length) else -1
+                let hit = retain && findRetained cache spx top bottom sampleY slot
+                // Blending over the cleared slot stores the sampled pixels.
+                let out = if retain then System.Span<uint32>(cache.Slots) else dpx
+                let at = if retain then slot * (width + 2 * cache.ColumnCount) else row
+                if hit then ()
+                elif reuseRows then
+                    if above.Length = 0 then
+                        above <- Array.zeroCreate<uint32> width
+                        below <- Array.zeroCreate<uint32> width
+                    // Step down, or up when the image is flipped.
+                    if aboveRow <> top && (belowRow = top || aboveRow = bottom) then
+                        let pixels = above
+                        let offset = aboveRow
+                        above <- below
+                        aboveRow <- belowRow
+                        below <- pixels
+                        belowRow <- offset
+                    if aboveRow <> top then
+                        interpolateRow spx top lefts rights fxs above
+                        aboveRow <- top
+                    if fy <> 0.0 && belowRow <> bottom then
+                        interpolateRow spx bottom lefts rights fxs below
+                        belowRow <- bottom
+                    for i = 0 to width - 1 do
+                        if lefts.[i] >= 0 then
+                            let pixel = if fy = 0.0 then above.[i] else mixRows above.[i] below.[i] fy
+                            out.[at + i] <- blendPx pixel out.[at + i]
+                elif smooth then
+#else
+                let out = dpx
+                let at = row
                 if smooth then
-                    let fy = sampleY - float texel
-                    let bottom = clampIndex (src.H - 1) (texel + 1) * src.W
+#endif
                     for i = 0 to width - 1 do
                         let left = lefts.[i]
                         if left >= 0 then
@@ -3152,12 +3398,73 @@ module Raster =
                                     let c01 = spx.[bottom + left]
                                     let c11 = spx.[bottom + right]
                                     mixBilinear c00 c10 c01 c11 fx fy
-                            dpx.[row + i] <- blendPx pixel dpx.[row + i]
+                            out.[at + i] <- blendPx pixel out.[at + i]
                 else
                     for i = 0 to width - 1 do
                         let left = lefts.[i]
                         if left >= 0 then
                             dpx.[row + i] <- blendPx spx.[top + left] dpx.[row + i]
+#if !RBT && !FABLE_COMPILER
+                if retain then
+                    cache.SampleYs.[slot] <- sampleY
+                    blendRow (out.Slice(at, width)) (dpx.Slice(row, width))
+#endif
+
+#if !RBT && !FABLE_COMPILER
+    // Clips normally draw into a copy of their backdrop. These commands touch
+    // only pixels of their target and run no caller code, so they can draw
+    // into it directly unless an image reads the pixels being drawn. Anything
+    // else is refused, including nested clips, which then decide for
+    // themselves and are not scanned again.
+    let rec private drawsInPlace (target: Framebuffer) cmd =
+        match cmd with
+        | Group (_, _, cmds) -> cmds |> List.forall (drawsInPlace target)
+        | FillRect _ | FillRoundedRect _ | FillRoundedRect4 _
+        | FillPath (_, Solid _, _) | DrawGlyphs (_, _, Solid _) -> true
+        | DrawImage (src, _, _, _) | DrawImageReduced (src, _, _, _) | Blit (src, _, _) ->
+            not (pixelsOverlap src.Pixels target.Pixels)
+        | _ -> false
+
+    // Grow bounds (left, top, right, bottom) by the device pixels a command can
+    // touch. False if that is not simple to tell. The limit keeps rounding far
+    // below the pixel of padding that copyBounds adds.
+    let rec private addBounds (bounds: float[]) (m: Matrix3x2) cmd =
+        let small v = abs v < 1e9 // false for NaN
+        let add x0 y0 x1 y1 =
+            bounds.[0] <- min bounds.[0] (min x0 x1)
+            bounds.[1] <- min bounds.[1] (min y0 y1)
+            bounds.[2] <- max bounds.[2] (max x0 x1)
+            bounds.[3] <- max bounds.[3] (max y0 y1)
+            small x0 && small y0 && small x1 && small y1
+        match cmd with
+        | Group (xform, _, cmds) ->
+            let combined = Matrix3x2.multiply xform m
+            cmds |> List.forall (addBounds bounds combined)
+        | FillRect (r, _) | DrawImage (_, _, r, _) when m.M12 = 0.0 && m.M21 = 0.0 ->
+            let p, _, q, _ = transformRect m r
+            small m.DX && small m.DY && small (float r.Pos.X) && small (float r.Pos.Y)
+            && small (float r.Size.X) && small (float r.Size.Y)
+            && add (float p.X) (float p.Y) (float q.X) (float q.Y)
+        | Blit (src, pos, _) ->
+            // A blit is never scaled.
+            let p = Matrix3x2.transformVec2 m pos
+            add (float p.X) (float p.Y) (float p.X + float src.W) (float p.Y + float src.H)
+        | _ -> false
+
+    // The part of a w x h clip layer that must be copied in and out.
+    let private copyBounds (m: Matrix3x2) w h (cmds: Cmd list) =
+        let bounds = [| infinity; infinity; -infinity; -infinity |]
+        if not cmds.IsEmpty && cmds |> List.forall (addBounds bounds m) then
+            let clamp (size: int) (v: float) = int (max 0.0 (min (float size) v))
+            let left, top = clamp w (floor bounds.[0] - 1.0), clamp h (floor bounds.[1] - 1.0)
+            let right, bottom = clamp w (ceil bounds.[2] + 1.0), clamp h (ceil bounds.[3] + 1.0)
+            struct (left, top, right - left, bottom - top)
+        else struct (0, 0, w, h)
+
+    let private copyBlock (src: Framebuffer) sx sy (dst: Framebuffer) dx dy w h =
+        for row = 0 to h - 1 do
+            Framebuffer.blit src ((sy + row) * src.W + sx) dst ((dy + row) * dst.W + dx) w
+#endif
 
     let rec dispatchWithTransform (fb: Framebuffer) (m: Matrix3x2) (cmd: Cmd) =
         let isIdentity (m: Matrix3x2) =
@@ -3459,15 +3766,31 @@ module Raster =
                 let height = min (src.H - sy) (fb.H - ty)
                 let spx = src.Pixels
                 let fpx = fb.Pixels
-                for row = 0 to height - 1 do
-                    let s = (row + sy) * src.W + sx
-                    let d = (row + ty) * fb.W + tx
-                    if opacity = 1.0 then
+                if opacity = 1.0 then
+#if !RBT && !FABLE_COMPILER
+                    if pixelsOverlap spx fpx then
+                        for row = 0 to height - 1 do
+                            let s = (row + sy) * src.W + sx
+                            let d = (row + ty) * fb.W + tx
+                            blendRowForward (spx.Slice(s, width)) (fpx.Slice(d, width))
+                    else
+                        for row = 0 to height - 1 do
+                            let s = (row + sy) * src.W + sx
+                            let d = (row + ty) * fb.W + tx
+                            blendRow (spx.Slice(s, width)) (fpx.Slice(d, width))
+#else
+                    for row = 0 to height - 1 do
+                        let s = (row + sy) * src.W + sx
+                        let d = (row + ty) * fb.W + tx
                         for x = 0 to width - 1 do
                             let p = spx.[s + x]
                             if Pixel.a p <> 0uy then
                                 fpx.[d + x] <- blendPx p fpx.[d + x]
-                    else
+#endif
+                else
+                    for row = 0 to height - 1 do
+                        let s = (row + sy) * src.W + sx
+                        let d = (row + ty) * fb.W + tx
                         for x = 0 to width - 1 do
                             let p = spx.[s + x]
                             if Pixel.a p <> 0uy then
@@ -3692,10 +4015,27 @@ module Raster =
                     let cw' = max 0 (min fb.W (cx + cw) - cx')
                     let ch' = max 0 (min fb.H (cy + ch) - cy')
                     if cw' > 0 && ch' > 0 then
-                        let tmp = copyRegion fb cx' cy' cw' ch'
                         let m' = { m with DX = m.DX - float cx'; DY = m.DY - float cy' }
+#if !RBT && !FABLE_COMPILER
+                        // Full-width rows are contiguous and can be the target themselves.
+                        let rows : Framebuffer =
+                            if cw' = fb.W then { W = cw'; H = ch'; Px = fb.Px.Slice(cy' * cw', cw' * ch') } else fb
+                        if cw' = fb.W && cmds |> List.forall (drawsInPlace rows) then
+                            cmds |> List.iter (dispatchWithTransformAA rows m' aaSamples)
+                        else
+                            // The layer keeps the clip's size and origin, so coordinates round
+                            // as before; pixels outside the copied block stay undefined.
+                            let struct (left, top, w, h) = copyBounds m' cw' ch' cmds
+                            let tmp = rentFb false cw' ch'
+                            copyBlock fb (cx' + left) (cy' + top) tmp left top w h
+                            cmds |> List.iter (dispatchWithTransformAA tmp m' aaSamples)
+                            copyBlock tmp left top fb (cx' + left) (cy' + top) w h
+                            releaseTempFb tmp
+#else
+                        let tmp = copyRegion fb cx' cy' cw' ch'
                         cmds |> List.iter (dispatchWithTransformAA tmp m' aaSamples)
                         restoreRegion fb cx' cy' tmp
+#endif
                 | None ->
                     let contours = flattenPath clipSegs'
                     let struct (left, top, w, h) = maskBounds fb contours
