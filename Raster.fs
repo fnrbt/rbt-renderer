@@ -877,7 +877,7 @@ module Raster =
         List.ofSeq contours
 
 
-    // ── Scanline fill (even-odd rule) ──
+    // ── Scanline fill ──
 
     let private sortXs (xs: ResizeArray<float>) =
 #if RBT
@@ -893,231 +893,81 @@ module Raster =
         crossings.Sort(fun (a, _) (b, _) -> compare a b)
 #endif
 
-    let scanlineFill (fb: Framebuffer) (contours: (float * float) list list) (c: Color) (fillRule: FillRule) =
-        let mutable minY = fb.H
+#if RBT
+    let private sortMaskHits (hits: ResizeArray<struct (float * int)>) =
+        ResizeArray.sortInPlaceBy (fun struct (x, _) -> x) hits
+#else
+    let private compareMaskHits =
+        System.Comparison<struct (float * int)>(fun struct (a, _) struct (b, _) -> compare a b)
+
+    let private sortMaskHits (hits: ResizeArray<struct (float * int)>) =
+        if hits.Count = 2 then
+            let struct (x, _) as a = hits.[0]
+            let struct (y, _) as b = hits.[1]
+            if compare x y > 0 then
+                hits.[0] <- b
+                hits.[1] <- a
+        elif hits.Count > 2 then hits.Sort compareMaskHits
+#endif
+
+    // Binary fills and clips sample y at pixel centers but include both
+    // integer x endpoints. Keep coincident spans separate for source-over.
+    let private binarySpans w h (contours: (float * float) list list) fillRule (emit: int -> int -> int -> unit) =
+        let mutable minY = h
         let mutable maxY = 0
         for contour in contours do
             for (_, y) in contour do
-                let iy = int y
-                if iy < minY then minY <- iy
-                if iy > maxY then maxY <- iy
-        minY <- max 0 minY
-        maxY <- min (fb.H - 1) maxY
-        match fillRule with
-        | EvenOdd ->
-            let xs = ResizeArray<float>()
-            for row = minY to maxY do
-                xs.Clear()
-                let scanY = float row + 0.5
-                for contour in contours do
-                    let pts = contour
-                    let n = List.length pts
-                    if n >= 2 then
-                        for i = 0 to n - 2 do
-                            let (x0, y0) = pts.[i]
-                            let (x1, y1) = pts.[i + 1]
-                            if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
-                                let t = (scanY - y0) / (y1 - y0)
-                                xs.Add(x0 + t * (x1 - x0))
-                sortXs xs
-                let mutable i = 0
-                while i + 1 < xs.Count do
-                    let xStart = max 0 (int (ceil xs.[i]))
-                    let xEnd = min (fb.W - 1) (int (floor xs.[i + 1]))
-                    for x = xStart to xEnd do
-                        putPixel fb x row c
-                    i <- i + 2
-        | NonZero ->
-            let crossings = ResizeArray<float * int>()
-            for row = minY to maxY do
-                crossings.Clear()
-                let scanY = float row + 0.5
-                for contour in contours do
-                    let pts = contour
-                    let n = List.length pts
-                    if n >= 2 then
-                        for i = 0 to n - 2 do
-                            let (x0, y0) = pts.[i]
-                            let (x1, y1) = pts.[i + 1]
-                            if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
-                                let t = (scanY - y0) / (y1 - y0)
-                                let xHit = x0 + t * (x1 - x0)
-                                let dir = if y0 < y1 then 1 else -1
-                                crossings.Add(xHit, dir)
-                sortCrossings crossings
-                let mutable winding = 0
-                let mutable i = 0
-                while i < crossings.Count do
-                    let (xHit, dir) = crossings.[i]
-                    let prevWinding = winding
-                    winding <- winding + dir
-                    if prevWinding = 0 && winding <> 0 then
-                        let spanStart = xHit
-                        i <- i + 1
-                        while i < crossings.Count && winding <> 0 do
-                            let (xh2, d2) = crossings.[i]
-                            winding <- winding + d2
-                            if winding = 0 then
-                                let xStart = max 0 (int (ceil spanStart))
-                                let xEnd = min (fb.W - 1) (int (floor xh2))
-                                for x = xStart to xEnd do
-                                    putPixel fb x row c
-                            i <- i + 1
-                    else
-                        i <- i + 1
+                minY <- min minY (int y)
+                maxY <- max maxY (int y)
+        let hits = ResizeArray<struct (float * int)>()
+        for row = max 0 minY to min (h - 1) maxY do
+            hits.Clear()
+            let scanY = float row + 0.5
+            for contour in contours do
+                let mutable pts = contour
+                while not pts.IsEmpty && not pts.Tail.IsEmpty do
+                    let x0, y0 = pts.Head
+                    pts <- pts.Tail
+                    let x1, y1 = pts.Head
+                    if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
+                        let t = (scanY - y0) / (y1 - y0)
+                        hits.Add(struct (x0 + t * (x1 - x0), if y0 < y1 then 1 else -1))
+            sortMaskHits hits
+            let mutable winding = 0
+            let mutable start = 0.0
+            for i = 0 to hits.Count - 1 do
+                let struct (x, dir) = hits.[i]
+                if winding = 0 then start <- x
+                winding <- if fillRule = EvenOdd then 1 - winding else winding + dir
+                if winding = 0 then
+                    let left = max 0 (int (ceil start))
+                    let right = min (w - 1) (int (floor x))
+                    if left <= right then emit row left right
+
+    let scanlineFill (fb: Framebuffer) (contours: (float * float) list list) (c: Color) (fillRule: FillRule) =
+        let src = Pixel.fromColorPremul c
+        if c.A > 0uy then
+            binarySpans fb.W fb.H contours fillRule (fun row left right ->
+                let offset = row * fb.W
+                if c.A = 255uy then Framebuffer.fill fb (offset + left) (right - left + 1) src
+                else
+                    let px = fb.Pixels
+                    for i = offset + left to offset + right do
+                        px.[i] <- blendPx src px.[i])
 
     let scanlineFillPaint (fb: Framebuffer) (contours: (float * float) list list) (paint: Paint) (fillRule: FillRule) =
         match paint with
         | NoPaint -> ()
         | Solid c -> scanlineFill fb contours c fillRule
         | LinearGradient _ | RadialGradient _ | ConicGradient _ | FocalRadialGradient _ | TilingPaint _ | ImagePaint _ ->
-            let mutable minY = fb.H
-            let mutable maxY = 0
-            for contour in contours do
-                for (_, y) in contour do
-                    let iy = int y
-                    if iy < minY then minY <- iy
-                    if iy > maxY then maxY <- iy
-            minY <- max 0 minY
-            maxY <- min (fb.H - 1) maxY
-            match fillRule with
-            | EvenOdd ->
-                let xs = ResizeArray<float>()
-                for row = minY to maxY do
-                    xs.Clear()
-                    let scanY = float row + 0.5
-                    for contour in contours do
-                        let pts = contour
-                        let n = List.length pts
-                        if n >= 2 then
-                            for i = 0 to n - 2 do
-                                let (x0, y0) = pts.[i]
-                                let (x1, y1) = pts.[i + 1]
-                                if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
-                                    let t = (scanY - y0) / (y1 - y0)
-                                    xs.Add(x0 + t * (x1 - x0))
-                    sortXs xs
-                    let mutable i = 0
-                    while i + 1 < xs.Count do
-                        let xStart = max 0 (int (ceil xs.[i]))
-                        let xEnd = min (fb.W - 1) (int (floor xs.[i + 1]))
-                        for x = xStart to xEnd do
-                            let c = samplePaintAt paint x row
-                            putPixel fb x row c
-                        i <- i + 2
-            | NonZero ->
-                let crossings = ResizeArray<float * int>()
-                for row = minY to maxY do
-                    crossings.Clear()
-                    let scanY = float row + 0.5
-                    for contour in contours do
-                        let pts = contour
-                        let n = List.length pts
-                        if n >= 2 then
-                            for i = 0 to n - 2 do
-                                let (x0, y0) = pts.[i]
-                                let (x1, y1) = pts.[i + 1]
-                                if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
-                                    let t = (scanY - y0) / (y1 - y0)
-                                    let xHit = x0 + t * (x1 - x0)
-                                    let dir = if y0 < y1 then 1 else -1
-                                    crossings.Add(xHit, dir)
-                    sortCrossings crossings
-                    let mutable winding = 0
-                    let mutable i = 0
-                    while i < crossings.Count do
-                        let (xHit, dir) = crossings.[i]
-                        let prevWinding = winding
-                        winding <- winding + dir
-                        if prevWinding = 0 && winding <> 0 then
-                            let spanStart = xHit
-                            i <- i + 1
-                            while i < crossings.Count && winding <> 0 do
-                                let (xh2, d2) = crossings.[i]
-                                winding <- winding + d2
-                                if winding = 0 then
-                                    let xStart = max 0 (int (ceil spanStart))
-                                    let xEnd = min (fb.W - 1) (int (floor xh2))
-                                    for x = xStart to xEnd do
-                                        let c = samplePaintAt paint x row
-                                        putPixel fb x row c
-                                i <- i + 1
-                        else
-                            i <- i + 1
+            binarySpans fb.W fb.H contours fillRule (fun row left right ->
+                for x = left to right do
+                    putPixel fb x row (samplePaintAt paint x row))
 
     let buildClipMask (w: int) (h: int) (contours: (float * float) list list) (fillRule: FillRule) : byte[] =
         let mask = Array.zeroCreate (w * h)
-        let mutable minY = h
-        let mutable maxY = 0
-        for contour in contours do
-            for (_, y) in contour do
-                let iy = int y
-                if iy < minY then minY <- iy
-                if iy > maxY then maxY <- iy
-        minY <- max 0 minY
-        maxY <- min (h - 1) maxY
-        match fillRule with
-        | EvenOdd ->
-            let xs = ResizeArray<float>()
-            for row = minY to maxY do
-                xs.Clear()
-                let scanY = float row + 0.5
-                for contour in contours do
-                    let pts = contour
-                    let n = List.length pts
-                    if n >= 2 then
-                        for i = 0 to n - 2 do
-                            let (x0, y0) = pts.[i]
-                            let (x1, y1) = pts.[i + 1]
-                            if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
-                                let t = (scanY - y0) / (y1 - y0)
-                                xs.Add(x0 + t * (x1 - x0))
-                sortXs xs
-                let mutable i = 0
-                while i + 1 < xs.Count do
-                    let xStart = max 0 (int (ceil xs.[i]))
-                    let xEnd = min (w - 1) (int (floor xs.[i + 1]))
-                    for x = xStart to xEnd do
-                        mask.[row * w + x] <- 255uy
-                    i <- i + 2
-        | NonZero ->
-            let crossings = ResizeArray<float * int>()
-            for row = minY to maxY do
-                crossings.Clear()
-                let scanY = float row + 0.5
-                for contour in contours do
-                    let pts = contour
-                    let n = List.length pts
-                    if n >= 2 then
-                        for i = 0 to n - 2 do
-                            let (x0, y0) = pts.[i]
-                            let (x1, y1) = pts.[i + 1]
-                            if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
-                                let t = (scanY - y0) / (y1 - y0)
-                                let xHit = x0 + t * (x1 - x0)
-                                let dir = if y0 < y1 then 1 else -1
-                                crossings.Add(xHit, dir)
-                sortCrossings crossings
-                let mutable winding = 0
-                let mutable i = 0
-                while i < crossings.Count do
-                    let (xHit, dir) = crossings.[i]
-                    let prevWinding = winding
-                    winding <- winding + dir
-                    if prevWinding = 0 && winding <> 0 then
-                        let spanStart = xHit
-                        i <- i + 1
-                        while i < crossings.Count && winding <> 0 do
-                            let (xh2, d2) = crossings.[i]
-                            winding <- winding + d2
-                            if winding = 0 then
-                                let xStart = max 0 (int (ceil spanStart))
-                                let xEnd = min (w - 1) (int (floor xh2))
-                                for x = xStart to xEnd do
-                                    mask.[row * w + x] <- 255uy
-                            i <- i + 1
-                    else
-                        i <- i + 1
+        binarySpans w h contours fillRule (fun row left right ->
+            Array.fill mask (row * w + left) (right - left + 1) 255uy)
         mask
 
     // ── Analytical anti-aliased scanline fill ──
@@ -1360,23 +1210,6 @@ module Raster =
 
     let internal fillGlyphAA fb contours paint samples =
         scanlinePaintAA true fb contours paint samples NonZero
-
-#if RBT
-    let private sortMaskHits (hits: ResizeArray<struct (float * int)>) =
-        ResizeArray.sortInPlaceBy (fun struct (x, _) -> x) hits
-#else
-    let private compareMaskHits =
-        System.Comparison<struct (float * int)>(fun struct (a, _) struct (b, _) -> compare a b)
-
-    let private sortMaskHits (hits: ResizeArray<struct (float * int)>) =
-        if hits.Count = 2 then
-            let struct (x, _) as a = hits.[0]
-            let struct (y, _) as b = hits.[1]
-            if compare x y > 0 then
-                hits.[0] <- b
-                hits.[1] <- a
-        elif hits.Count > 2 then hits.Sort compareMaskHits
-#endif
 
     let private buildMaskAA left top (w: int) (h: int) (contours: (float * float) list list) (samples: int) (fillRule: FillRule) : byte[] =
         let mask = Array.zeroCreate (w * h)
@@ -3494,14 +3327,11 @@ module Raster =
                     restoreRegion fb cx' cy' tmp
             | None ->
                 let contours = flattenPath clipSegs'
-                let mask = buildClipMask fb.W fb.H contours fillRule
                 let tmp = copyRegion fb 0 0 fb.W fb.H
                 cmds |> List.iter (dispatchWithTransform tmp m)
-                let tpx = tmp.Pixels
-                let fpx = fb.Pixels
-                for i = 0 to fb.Px.Length - 1 do
-                    if mask.[i] > 0uy then
-                        fpx.[i] <- tpx.[i]
+                binarySpans fb.W fb.H contours fillRule (fun row left right ->
+                    let start = row * fb.W + left
+                    Framebuffer.blit tmp start fb start (right - left + 1))
                 releaseTempFb tmp
         | Filtered (filters, cmds) ->
             let tmp = getTempFb fb.W fb.H

@@ -15,6 +15,32 @@ let run () =
                         [ { Offset = 0.0; StopColor = Color.black }
                           { Offset = 1.0; StopColor = Color.white } ], Pad)
     for rule in [ EvenOdd; NonZero ] do
+        // A binary span includes both integer endpoints. At the shared
+        // edge the two translucent spans blend twice, but a clip restoring
+        // a layer must copy the once-painted pixel, not blend twice.
+        let box l r = [ l,1.5; r,1.5; r,4.5; l,4.5; l,1.5 ]
+        let contours = [box 1.25 4.; box 4. 6.]
+        let tint = Color.rgba 80uy 96uy 128uy 100uy
+        let src = Pixel.fromColorPremul tint
+        let once = Pixel.blend src (Pixel.fromColorPremul Color.white)
+        let filled = Framebuffer.create 8 6 Color.white
+        Raster.scanlineFill filled contours tint rule
+        if filled.Pixels.[12] <> Pixel.blend src once then
+            failwithf "Shared binary span endpoint lost a blend: %A" rule
+        let path =
+            [ for pts in contours do
+                yield MoveTo(vec2 (fst pts.Head) (snd pts.Head))
+                for x,y in pts.Tail do yield LineTo(vec2 x y)
+                yield Close ]
+        let clipped = Framebuffer.create 8 6 Color.white
+        Raster.dispatchWithTransform clipped Matrix3x2.identity (Clip(path, rule, [FillRect(rect 0. 0. 8. 6., tint)]))
+        let binary = Raster.buildClipMask 8 6 contours rule
+        for i = 0 to 47 do
+            let x,y = i % 8, i / 8
+            let inside = x >= 2 && x <= 6 && y >= 1 && y < 4
+            if binary.[i] <> (if inside then 255uy else 0uy)
+               || clipped.Pixels.[i] <> (if inside then once else Pixel.fromColorPremul Color.white) then
+                failwithf "Binary clip at %d,%d rule=%A" x y rule
         let render paint contours =
             let fb = Framebuffer.create 16 16 (Color.rgba 0uy 0uy 0uy 0uy)
             Raster.scanlineFillPaintAA fb contours paint 4 rule
