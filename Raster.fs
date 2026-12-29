@@ -780,7 +780,7 @@ module Raster =
                 acc.Add(x, y)
         acc
 
-    let flattenPath (segs: PathSeg list) : (float * float) list list =
+    let inline private flattenPathWith (point: Vec2 -> struct (float * float)) radiusScale (segs: PathSeg list) : (float * float) list list =
         let contours = ResizeArray<(float * float) list>()
         let cur = ResizeArray<float * float>()
         let mutable cx, cy = 0.0, 0.0
@@ -793,29 +793,39 @@ module Raster =
             match seg with
             | MoveTo p ->
                 finishContour ()
-                cx <- float p.X; cy <- float p.Y
+                let struct (nx, ny) = point p
+                cx <- nx; cy <- ny
                 startX <- cx; startY <- cy
                 cur.Add(cx, cy)
             | LineTo p ->
-                let nx, ny = float p.X, float p.Y
+                let struct (nx, ny) = point p
                 cur.Add(nx, ny)
                 cx <- nx; cy <- ny
             | QuadTo (cp, pt) ->
-                appendQuad cur cx cy (float cp.X) (float cp.Y) (float pt.X) (float pt.Y) 0.5
-                cx <- float pt.X; cy <- float pt.Y
+                let struct (qx, qy) = point cp
+                let struct (nx, ny) = point pt
+                appendQuad cur cx cy qx qy nx ny 0.5
+                cx <- nx; cy <- ny
             | CubicTo (c1, c2, pt) ->
-                appendCubic cur cx cy (float c1.X) (float c1.Y) (float c2.X) (float c2.Y) (float pt.X) (float pt.Y) 0.5
-                cx <- float pt.X; cy <- float pt.Y
+                let struct (ax, ay) = point c1
+                let struct (bx, by) = point c2
+                let struct (nx, ny) = point pt
+                appendCubic cur cx cy ax ay bx by nx ny 0.5
+                cx <- nx; cy <- ny
             | ArcTo (rx, ry, rot, la, sw, pt) ->
-                let pts = flattenArc cx cy (float rx) (float ry) rot la sw (float pt.X) (float pt.Y) 0.5
+                let struct (nx, ny) = point pt
+                let pts = flattenArc cx cy (float rx * radiusScale) (float ry * radiusScale) rot la sw nx ny 0.5
                 for p in pts do cur.Add(p)
-                cx <- float pt.X; cy <- float pt.Y
+                cx <- nx; cy <- ny
             | Close ->
                 if cur.Count > 0 then
                     cur.Add(startX, startY)
                     cx <- startX; cy <- startY
         finishContour ()
         Seq.toList contours
+
+    let flattenPath segs = flattenPathWith (fun p -> struct (float p.X, float p.Y)) 1.0 segs
+
     /// Stroke contours retain whether they ended with Close. An open contour
     /// returning to its start still has two endpoint caps, not a closing join.
     let flattenStrokePath (segs: PathSeg list) =
@@ -1341,7 +1351,13 @@ module Raster =
         System.Comparison<struct (float * int)>(fun struct (a, _) struct (b, _) -> compare a b)
 
     let private sortMaskHits (hits: ResizeArray<struct (float * int)>) =
-        hits.Sort compareMaskHits
+        if hits.Count = 2 then
+            let struct (x, _) as a = hits.[0]
+            let struct (y, _) as b = hits.[1]
+            if compare x y > 0 then
+                hits.[0] <- b
+                hits.[1] <- a
+        elif hits.Count > 2 then hits.Sort compareMaskHits
 #endif
 
     let private buildMaskAA left top (w: int) (h: int) (contours: (float * float) list list) (samples: int) (fillRule: FillRule) : byte[] =
@@ -1491,10 +1507,14 @@ module Raster =
           X: float; Y: float; DX: float; DY: float; Width: int; Height: int }
 
     let private fractionalGlyphs = Dictionary<FractionalGlyphKey, GlyphBitmap>()
+    let private fractionalOrder = Queue<FractionalGlyphKey>()
+    // Charge the dictionary and queue keys, bitmap and array header too.
+    let private fractionalCost (bmp: GlyphBitmap) = 256 + bmp.ByteSize
     let mutable private fractionalBytes = 0
 
     let private clearFractionalGlyphs () =
         fractionalGlyphs.Clear()
+        fractionalOrder.Clear()
         fractionalBytes <- 0
 
     let mutable private glyphCacheTotalBytes = 0
@@ -1523,11 +1543,13 @@ module Raster =
                 let dx, dy = u - x, v - y
                 let length = sqrt (dx * dx + dy * dy)
                 struct (dy / length, -dx / length)
+            let points = ResizeArray<float * float>()
+            let same (x: float, y: float) (u, v) = x = u && y = v
             let expand contour =
-                let points = ResizeArray<float * float>()
+                points.Clear()
                 for p in contour do
-                    if points.Count = 0 || points.[points.Count - 1] <> p then points.Add p
-                if points.Count > 1 && points.[0] = points.[points.Count - 1] then
+                    if points.Count = 0 || not (same points.[points.Count - 1] p) then points.Add p
+                if points.Count > 1 && same points.[0] points.[points.Count - 1] then
                     points.RemoveAt(points.Count - 1)
                 if points.Count < 3 then contour
                 else
@@ -1542,8 +1564,10 @@ module Raster =
                         let k = offset / max 0.5 (1.0 + ax * bx + ay * by)
                         points.[i] <- (x + 0.075 * (ax + bx) * k, y + 0.05 * (ay + by) * k)
                         prev <- n
-                    points.Add points.[0]
-                    List.ofSeq points
+                    let mutable result = [points.[0]]
+                    for i = points.Count - 1 downto 0 do
+                        result <- points.[i] :: result
+                    result
             List.map expand contours
 
     // Half strength adds 0.075 px across a stem and 0.05 px across a bar.
@@ -1559,8 +1583,7 @@ module Raster =
             let outline = Text.glyphOutline font glyphId
             if outline.IsEmpty then None
             else
-                let segs = outline |> List.map transform
-                let contours = flattenPath segs |> darkenGlyph ppem
+                let contours = outline |> List.map transform |> flattenPath |> darkenGlyph ppem
                 // Compute tight bounding box
                 let mutable minX = infinity
                 let mutable minY = infinity
@@ -2788,6 +2811,26 @@ module Raster =
                 if Pixel.a sc > 0uy then dp.[i] <- blendWithMode mode sc backdrop
 
 #if !RBT
+    // A Bezier remains in its control hull. When the baseline starts outside
+    // the target, reject only if every control point lies beyond the same
+    // edge, leaving a pixel for the limited darkening joins.
+    let private clippedGlyph (key: FractionalGlyphKey) scale outline =
+        let ox, oy = key.X + key.DX, key.Y + key.DY
+        let w, h = float key.Width, float key.Height
+        if ox >= 0.0 && ox < w && oy >= 0.0 && oy < h then false
+        else
+            let beyond (p: Vec2) =
+                if oy < 0.0 then float p.Y * scale + key.Y + key.DY <= -1.0
+                elif oy >= h then float p.Y * scale + key.Y + key.DY >= h + 1.0
+                elif ox < 0.0 then float p.X * scale + key.X + key.DX <= -1.0
+                else float p.X * scale + key.X + key.DX >= w + 1.0
+            outline |> List.forall (function
+                | MoveTo p | LineTo p -> beyond p
+                | QuadTo (a, p) -> beyond a && beyond p
+                | CubicTo (a, b, p) -> beyond a && beyond b && beyond p
+                | Close -> true
+                | ArcTo _ -> false)
+
     let private drawFractionalGlyph (fb: Framebuffer) (m: Matrix3x2) samples (run: Text.GlyphRun) glyph x y paint =
         let key =
             { FontId = Text.fontId run.Font; Glyph = glyph; Size = run.FontSize; Samples = samples
@@ -2800,11 +2843,13 @@ module Raster =
         | true, bmp -> blit bmp
         | _ ->
             let outline = Text.glyphOutline run.Font glyph
-            if not outline.IsEmpty then
-                let scale = run.FontSize / Text.unitsPerEm run.Font
-                let local = Text.translatePathSeg x y scale
-                let transform = if m.DX = 0.0 && m.DY = 0.0 then local else local >> transformPathSeg m
-                let contours = outline |> List.map transform |> flattenPath |> darkenGlyph run.FontSize
+            let scale = run.FontSize / Text.unitsPerEm run.Font
+            if not outline.IsEmpty && not (clippedGlyph key scale outline) then
+                // Transform each control point as it is consumed. Keep the two
+                // additions separate, matching translatePathSeg then translation.
+                let point (p: Vec2) =
+                    struct (float p.X * scale + x + m.DX, float p.Y * scale + y + m.DY)
+                let contours = flattenPathWith point scale outline |> darkenGlyph run.FontSize
                 let mutable left, top = fb.W, fb.H
                 let mutable right, bottom = 0, 0
                 for contour in contours do
@@ -2821,10 +2866,14 @@ module Raster =
                     let alpha = buildMaskAA left top w h contours samples NonZero
                     let bmp = { Alpha = alpha; W = w; H = h; BearingX = left; BearingY = top; ByteSize = alpha.Length }
                     lock glyphCacheLock (fun () ->
-                        // Bound key and object overhead independently of coverage bytes.
-                        if fractionalGlyphs.Count >= 8192 || fractionalBytes + bmp.ByteSize > glyphCacheBudget then
-                            clearFractionalGlyphs ()
-                        if fractionalGlyphs.TryAdd(key, bmp) then fractionalBytes <- fractionalBytes + bmp.ByteSize)
+                        if fractionalGlyphs.TryAdd(key, bmp) then
+                            fractionalOrder.Enqueue key
+                            fractionalBytes <- fractionalBytes + fractionalCost bmp
+                            while fractionalBytes > glyphCacheBudget do
+                                let oldest = fractionalOrder.Dequeue()
+                                let mutable evicted = Unchecked.defaultof<GlyphBitmap>
+                                fractionalGlyphs.Remove(oldest, &evicted) |> ignore
+                                fractionalBytes <- fractionalBytes - fractionalCost evicted)
                     blit bmp
 #endif
 

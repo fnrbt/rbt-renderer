@@ -198,7 +198,15 @@ let checkFractionalCpuGlyphs font =
         if pass = 3 then Raster.clearGlyphBitmapCache ()
         for size in [9.333331; 13.333330; 13.37; 10.666664] do
             let runs = Text.layout font size "gAVeOqH"
-            for x, y, dx, dy in [-2.13, 8.01, 0.0, 0.0; -2.09, 8.11, 0.0, 0.0; -2.13, 8.01, 1.39, 12.5] do
+            // The last two placements sum to the same origin. Rounding the
+            // outline before the large translation changes edge coverage.
+            let shift = 17592186044416.0
+            for x, y, dx, dy in
+                [ -2.13, 8.01, 0.0, 0.0
+                  -2.09, 8.11, 0.0, 0.0
+                  -2.13, 8.01, 1.39, 12.5
+                  -2.125, 8.125, 0.0, 0.0
+                  shift - 2.125, shift + 8.125, -shift, -shift ] do
                 let origin = vec2 x y
                 let m = Matrix3x2.translate dx dy
                 let outlines =
