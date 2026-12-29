@@ -4,6 +4,8 @@ open System.Collections.Generic
 #if RBT
 open Rbt.Stdlib
 open Rbt.Stdlib.Trig
+#else
+open System.Runtime.Intrinsics
 #endif
 
 module Raster =
@@ -1671,8 +1673,77 @@ module Raster =
         let inline channel (sum: int) = byte ((uint64 sum * scale) >>> 56)
         Pixel.pack (channel b) (channel g) (channel r) (channel a)
 
+#if !RBT
+    // Slide four pixels at a time. Each word packs two channel sums, which fit
+    // in 16 bits for radius <= 127; a prefix sum of the entering-minus-leaving
+    // deltas gives the four windows. Packed deltas may borrow between halves,
+    // but adding the previous sums cancels that modulo 2^32.
+    // Requires w >= 4 and distinct arrays, since it reads ahead of its writes.
+    let private blurRowPacked (src: uint32[]) (dst: uint32[]) rowOff w radius =
+        let first = src.[rowOff]
+        let last = src.[rowOff + w - 1]
+        let mask = Vector128.Create(0x00ff00ffu)
+        let low = Vector128.Create(65535u)
+        let d = uint32 (2 * radius + 1)
+        // Exact for these sums; see the error bound in blurColumns.
+        let scale = Vector128.Create((0xffffffu + d) / d)
+        let inline avg (pair: Vector128<uint32>) =
+            let lo = ((pair &&& low) * scale) >>> 24
+            let hi = ((pair >>> 16) * scale) >>> 24
+            lo ||| (hi <<< 16)
+        // Shuffle index 4 is out of range and yields zero. Keep the indices
+        // literal at each call so the JIT emits a single instruction.
+        let inline prefix (v: Vector128<uint32>) =
+            let pairs = v + Vector128.Shuffle(v, Vector128.Create(4u, 0u, 1u, 2u))
+            pairs + Vector128.Shuffle(pairs, Vector128.Create(4u, 4u, 0u, 1u))
+        let inline splatLast (v: Vector128<uint32>) =
+            Vector128.Shuffle(v, Vector128.Create(3u, 3u, 3u, 3u))
+        // Four consecutive samples, with columns clamped to the row.
+        let inline samples i =
+            if i >= 0 && i <= w - 4 then Vector128.Create<uint32>(src, rowOff + i)
+            elif i >= w - 1 then Vector128.Create(last)
+            elif i <= -3 then Vector128.Create(first)
+            else
+                let inline at k = src.[rowOff + max 0 (min (w - 1) k)]
+                Vector128.Create(at i, at (i + 1), at (i + 2), at (i + 3))
+        // Start with the window centered on column -1.
+        let count = uint32 (radius + 1)
+        let mutable br0 = (first &&& 0x00ff00ffu) * count
+        let mutable ga0 = ((first >>> 8) &&& 0x00ff00ffu) * count
+        for k = 0 to radius - 1 do
+            let c = src.[rowOff + min (w - 1) k]
+            br0 <- br0 + (c &&& 0x00ff00ffu)
+            ga0 <- ga0 + ((c >>> 8) &&& 0x00ff00ffu)
+        let mutable br = Vector128.Create(br0)
+        let mutable ga = Vector128.Create(ga0)
+        let mutable pixel = avg br ||| (avg ga <<< 8)
+        let mutable x = 0
+        while x < w do
+            let a = samples (x + radius)
+            let b = samples (x - radius - 1)
+            if Vector128.EqualsAll(a, b) then
+                pixel <- splatLast pixel
+            else
+                let brs = br + prefix ((a &&& mask) - (b &&& mask))
+                let gas = ga + prefix (((a >>> 8) &&& mask) - ((b >>> 8) &&& mask))
+                pixel <- avg brs ||| (avg gas <<< 8)
+                br <- splatLast brs
+                ga <- splatLast gas
+            if x <= w - 4 then
+                Vector128.CopyTo(pixel, dst, rowOff + x)
+            else
+                for i = 0 to w - x - 1 do
+                    dst.[rowOff + x + i] <- Vector128.GetElement(pixel, i)
+            x <- x + 4
+#endif
+
     let boxBlurHInto (src: uint32[]) (dst: uint32[]) (w: int) (h: int) (radius: int) =
         let scale = blurReciprocal radius
+#if !RBT
+        let packed =
+            Vector128.IsHardwareAccelerated && radius >= 0 && radius <= 127
+            && w >= 8 && not (obj.ReferenceEquals(src, dst))
+#endif
         let blurRow rowOff =
             let mutable rSum = 0
             let mutable gSum = 0
@@ -1708,6 +1779,8 @@ module Raster =
                     System.ReadOnlySpan<uint32>(src, offset - w, w),
                     System.ReadOnlySpan<uint32>(src, offset, w)) then
                 System.Array.Copy(dst, offset - w, dst, offset, w)
+            elif packed then
+                blurRowPacked src dst offset w radius
             else
 #endif
                 blurRow offset
