@@ -1391,66 +1391,53 @@ module Raster =
         maxY <- min (top + h - 1) maxY
         let n = max 1 samples
         let coverage = Array.zeroCreate<float> w
-        match fillRule with
-        | EvenOdd ->
-            let xs = ResizeArray<float>()
-            for row = minY to maxY do
-                Array.fill coverage 0 w 0.0
-                for s = 0 to n - 1 do
-                    xs.Clear()
-                    let scanY = float row + (float s + 0.5) / float n
-                    for contour in contours do
-                        let mutable pts = contour
-                        while not pts.IsEmpty && not pts.Tail.IsEmpty do
-                            let (x0, y0) = pts.Head
-                            let (x1, y1) = pts.Tail.Head
-                            if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
-                                let t = (scanY - y0) / (y1 - y0)
-                                xs.Add(x0 + t * (x1 - x0))
-                            pts <- pts.Tail
-                    sortXs xs
-                    let mutable j = 0
-                    while j + 1 < xs.Count do
-                        addSpanCoverageAt left coverage w xs.[j] xs.[j + 1]
-                        j <- j + 2
-                for x = 0 to w - 1 do
-                    if coverage.[x] > 0.0 then
-                        mask.[(row - top) * w + x] <- byte (min 255.0 (255.0 * min 1.0 (coverage.[x] / float n)))
-        | NonZero ->
-            let edges = ResizeArray<struct (float * float * float * float)>()
-            let hits = ResizeArray<struct (float * int)>()
-            for row = minY to maxY do
-                Array.fill coverage 0 w 0.0
-                // Walk the linked contours once per row, not once per sample.
-                // Keep endpoint order for bit-exact device-space interpolation.
-                edges.Clear()
-                for contour in contours do
-                    let mutable pts = contour
-                    while not pts.IsEmpty && not pts.Tail.IsEmpty do
-                        let x0, y0 = pts.Head
-                        pts <- pts.Tail
-                        let x1, y1 = pts.Head
-                        if min y0 y1 < float row + 1.0 && max y0 y1 > float row && y0 <> y1 then
+        let edges = ResizeArray<struct (float * float * float * float)>()
+        let hits = ResizeArray<struct (float * int)>()
+        let mutable row = minY
+        while row <= maxY do
+            Array.fill coverage 0 w 0.0
+            edges.Clear()
+            // Between vertices, vertical edges give identical intersections at
+            // every sample. Stop before the row containing the next endpoint;
+            // any partial or sloping edge in this row prevents reuse.
+            let mutable nextRow = maxY + 1
+            for contour in contours do
+                let mutable pts = contour
+                while not pts.IsEmpty && not pts.Tail.IsEmpty do
+                    let x0, y0 = pts.Head
+                    pts <- pts.Tail
+                    let x1, y1 = pts.Head
+                    let lo, hi = min y0 y1, max y0 y1
+                    if hi > float row && y0 <> y1 then
+                        if lo >= float row + 1.0 then
+                            if lo < float nextRow then nextRow <- int lo
+                        else
                             edges.Add(struct (x0, y0, x1, y1))
-                for s = 0 to n - 1 do
-                    hits.Clear()
-                    let scanY = float row + (float s + 0.5) / float n
-                    for i = 0 to edges.Count - 1 do
-                        let struct (x0, y0, x1, y1) = edges.[i]
-                        if (y0 <= scanY) <> (y1 <= scanY) then
-                            let t = (scanY - y0) / (y1 - y0)
-                            hits.Add(struct (x0 + t * (x1 - x0), if y0 < y1 then 1 else -1))
-                    sortMaskHits hits
-                    let mutable winding = 0
-                    let mutable spanStart = 0.0
-                    for j = 0 to hits.Count - 1 do
-                        let struct (xHit, dir) = hits.[j]
-                        if winding = 0 then spanStart <- xHit
-                        winding <- winding + dir
-                        if winding = 0 then addSpanCoverageAt left coverage w spanStart xHit
-                for x = 0 to w - 1 do
-                    if coverage.[x] > 0.0 then
-                        mask.[(row - top) * w + x] <- byte (min 255.0 (255.0 * min 1.0 (coverage.[x] / float n)))
+                            if x0 <> x1 || lo > float row then nextRow <- row + 1
+                            elif hi < float nextRow then nextRow <- max (row + 1) (int hi)
+            for s = 0 to n - 1 do
+                hits.Clear()
+                let scanY = float row + (float s + 0.5) / float n
+                for i = 0 to edges.Count - 1 do
+                    let struct (x0, y0, x1, y1) = edges.[i]
+                    if (y0 <= scanY) <> (y1 <= scanY) then
+                        let t = (scanY - y0) / (y1 - y0)
+                        hits.Add(struct (x0 + t * (x1 - x0), if y0 < y1 then 1 else -1))
+                sortMaskHits hits
+                let mutable winding = 0
+                let mutable spanStart = 0.0
+                for j = 0 to hits.Count - 1 do
+                    let struct (xHit, dir) = hits.[j]
+                    if winding = 0 then spanStart <- xHit
+                    winding <- if fillRule = EvenOdd then 1 - winding else winding + dir
+                    if winding = 0 then addSpanCoverageAt left coverage w spanStart xHit
+            let offset = (row - top) * w
+            for x = 0 to w - 1 do
+                if coverage.[x] > 0.0 then
+                    mask.[offset + x] <- byte (min 255.0 (255.0 * min 1.0 (coverage.[x] / float n)))
+            for y = row + 1 to nextRow - 1 do
+                Array.blit mask offset mask ((y - top) * w) w
+            row <- nextRow
         mask
 
     let buildClipMaskAA w h contours samples fillRule =

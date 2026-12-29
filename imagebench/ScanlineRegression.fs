@@ -38,6 +38,16 @@ let run () =
         if mask.[0] <> 0uy || mask.[8 * 16 + 8] <> 255uy then
             failwith "Clip must exclude the exterior and cover the interior"
 
+        // A fractional hole interrupts a run of straight sides, then widens.
+        // Splitting the outside edges at each row forces independent sampling.
+        let hole = [ 5.25,5.5; 5.25,8.; 4.,10.; 10.,10.; 10.,5.5; 5.25,5.5 ]
+        let split =
+            [ yield 2.,2.
+              for y in 2..14 do yield 14.,float y
+              for y in 14 .. -1 .. 2 do yield 2.,float y ]
+        if clip [simple.Head; hole] <> clip [split; hole] then
+            failwithf "Vertical clip run crossed a contour change: %A" rule
+
         // Clipping a white layer over black must reproduce the full-size
         // coverage mask, including fractional edges at the viewport boundary.
         for x,y in [3.25, 4.5; -2.75, 1.; 14., 13.75; 21., 4.] do
