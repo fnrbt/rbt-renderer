@@ -477,6 +477,38 @@ module Raster =
         let pixel = Pixel.fromColorPremul c
         PixelRaster.line x0 y0 x1 y1 (int (float width / 2.0)) (fun x y -> putPx fb x y pixel)
 
+#if !RBT && !FABLE_COMPILER
+    // Blend one premultiplied, translucent color over a clipped rectangle.
+    // Each 16-bit lane holds two channels of a pixel. 255*254 + 128 plus its
+    // high byte fits in the lane, so this is Pixel.blend's exact rounding.
+    // Premultiplied channels never exceed alpha, so the final sum of source
+    // and scaled destination stays within each byte and cannot carry.
+    let private blendRect (px: System.Span<uint32>) stride x0 y0 x1 y1 (src: uint32) =
+        let low = System.Numerics.Vector<uint16>(0x00ffus)
+        let high = System.Numerics.Vector<uint16>(0xff00us)
+        let bias = System.Numerics.Vector<uint16>(0x0080us)
+        let inv = System.Numerics.Vector<uint16>(uint16 (255u - (src >>> 24)))
+        let source = System.Numerics.Vector.AsVectorUInt16(System.Numerics.Vector<uint32>(src))
+        // The rounded quotient is left in the high byte of each lane.
+        let inline scale (channel: System.Numerics.Vector<uint16>) =
+            let biased = channel * inv + bias
+            biased + (biased >>> 8)
+        for y = y0 to y1 - 1 do
+            let row = px.Slice(y * stride + x0, x1 - x0)
+            let mutable tail = 0
+            if System.Numerics.Vector.IsHardwareAccelerated then
+                let blocks =
+                    System.Runtime.InteropServices.MemoryMarshal.Cast<uint32, System.Numerics.Vector<uint16>>(row)
+                for i = 0 to blocks.Length - 1 do
+                    let dst = blocks.[i]
+                    let br = scale (dst &&& low) >>> 8
+                    let ga = scale (dst >>> 8) &&& high
+                    blocks.[i] <- source + (br ||| ga)
+                tail <- blocks.Length * System.Numerics.Vector<uint32>.Count
+            for x = tail to row.Length - 1 do
+                row.[x] <- blendPx src row.[x]
+#endif
+
     let fillRect (fb: Framebuffer) (r: Rect) (c: Color) =
         let x0 = max 0 (int (float r.Pos.X))
         let y0 = max 0 (int (float r.Pos.Y))
@@ -492,10 +524,14 @@ module Raster =
                 Framebuffer.fill fb (y * fb.W + x0) (x1 - x0) premul
         elif pa > 0uy then
             // Semi-transparent: blend, but skip per-pixel bounds check + toPremul
+#if !RBT && !FABLE_COMPILER
+            blendRect px fb.W x0 y0 x1 y1 premul
+#else
             for y = y0 to y1 - 1 do
                 let rowOff = y * fb.W
                 for x = x0 to x1 - 1 do
                     px.[rowOff + x] <- blendPx premul px.[rowOff + x]
+#endif
 
     let fillPaintRect (fb: Framebuffer) (x: int) (y: int) (w: int) (h: int) (paint: Paint) =
         let x0 = max 0 x
