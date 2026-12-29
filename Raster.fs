@@ -2044,9 +2044,56 @@ module Raster =
 #endif
                 blurRow offset
 
+#if !RBT
+    // Each lane scans one column. Pack two independent sums per word:
+    // 255 samples * 255 fits in 16 bits, even for fully opaque pixels.
+    let private blurColumns (src: uint32[]) (dst: uint32[]) w h radius =
+        let lanes = System.Numerics.Vector<uint32>.Count
+        let limit = w - w % lanes
+        let mask = System.Numerics.Vector<uint32>(0x00ff00ffu)
+        let low = System.Numerics.Vector<uint32>(65535u)
+        let d = uint32 (2 * radius + 1)
+        // ceil(2^24/d) introduces < 65025/2^24 < 1/d error. The
+        // scaled product fits uint32 and truncates to exact integer division.
+        let scale = System.Numerics.Vector<uint32>((0xffffffu + d) / d)
+        let inline avg pair =
+            let lo = ((pair &&& low) * scale) >>> 24
+            let hi = ((pair >>> 16) * scale) >>> 24
+            lo ||| (hi <<< 16)
+        let mutable x = 0
+        while x < limit do
+            let mutable br = System.Numerics.Vector<uint32>.Zero
+            let mutable ga = br
+            for k = -radius to radius do
+                let c = System.Numerics.Vector<uint32>(src, (max 0 (min (h-1) k)) * w + x)
+                br <- br + (c &&& mask)
+                ga <- ga + ((c >>> 8) &&& mask)
+            let mutable pixel = avg br ||| (avg ga <<< 8)
+            pixel.CopyTo(dst, x)
+            for y = 1 to h - 1 do
+                let a = System.Numerics.Vector<uint32>(src, min (h-1) (y+radius) * w + x)
+                let b = System.Numerics.Vector<uint32>(src, max 0 (y-radius-1) * w + x)
+                if not (System.Numerics.Vector.EqualsAll(a,b)) then
+                    br <- br - (b &&& mask) + (a &&& mask)
+                    ga <- ga - ((b >>> 8) &&& mask) + ((a >>> 8) &&& mask)
+                    pixel <- avg br ||| (avg ga <<< 8)
+                pixel.CopyTo(dst, y * w + x)
+            x <- x + lanes
+        limit
+#endif
+
     let boxBlurVInto (src: uint32[]) (dst: uint32[]) (w: int) (h: int) (radius: int) =
+#if !RBT
+        let start =
+            if System.Numerics.Vector.IsHardwareAccelerated && radius >= 0 && radius <= 127
+               && w >= System.Numerics.Vector<uint32>.Count && not (obj.ReferenceEquals(src, dst))
+            then blurColumns src dst w h radius
+            else 0
+#else
+        let start = 0
+#endif
         let scale = blurReciprocal radius
-        for x = 0 to w - 1 do
+        for x = start to w - 1 do
             let mutable rSum = 0
             let mutable gSum = 0
             let mutable bSum = 0
@@ -2280,7 +2327,12 @@ module Raster =
                     let crop = Array.zeroCreate<uint32> (fb.W * rows)
                     Framebuffer.blit fb first (Framebuffer.ofArray crop fb.W rows) 0 crop.Length
                     crop
-            let filtered = applyFilters fb.W rows filters snapshot
+            let filtered =
+                match filters with
+                | Blur radius :: rest ->
+                    blurInPlace snapshot fb.W rows radius
+                    applyFilters fb.W rows rest snapshot
+                | _ -> applyFilters fb.W rows filters snapshot
             let pixels = fb.Pixels
             for i = first to last do
                 if mask.[i] > 0uy then pixels.[i] <- filtered.[i - first]
@@ -3034,6 +3086,81 @@ module Raster =
                 pixels
 #endif
 
+    let private coveredPixel source original coverage =
+        let source = Pixel.toColor source
+        let original = Pixel.toColor original
+        let lerp (s: byte) (d: byte) = byte ((int s * coverage + int d * (255 - coverage) + 127) / 255)
+        Pixel.fromColor { R = lerp source.R original.R; G = lerp source.G original.G; B = lerp source.B original.B; A = lerp source.A original.A }
+
+    let private drawShadow (fb: Framebuffer) m (clip: (int * int * int * int * byte[]) option) cmd =
+        match cmd with
+        | BoxShadow (_, _, _, _, _, color, _, _) when color.A = 0uy -> ()
+        | BoxShadow (r, offsetX, offsetY, blurRadius, spread, color, inset, cornerRadius) ->
+            let spreadF = float spread
+            let shadowRect =
+                if inset then
+                    rect (float r.Pos.X + spreadF) (float r.Pos.Y + spreadF) (float r.Size.X - 2.0 * spreadF) (float r.Size.Y - 2.0 * spreadF)
+                else
+                    rect (float r.Pos.X - spreadF) (float r.Pos.Y - spreadF) (float r.Size.X + 2.0 * spreadF) (float r.Size.Y + 2.0 * spreadF)
+            let shadowCr =
+                match cornerRadius with
+                | Some cr ->
+                    let adj = if inset then float cr - spreadF else float cr + spreadF
+                    max 0.0 adj
+                | None -> 0.0
+            let shadowPath =
+                if shadowCr > 0.0 then roundedRectPath shadowRect (shadowCr * 1.0<px>) |> List.map (transformPathSeg m)
+                else
+                    let (p0, p1, p2, p3) = transformRect m shadowRect
+                    [ MoveTo p0; LineTo p1; LineTo p2; LineTo p3; Close ]
+            let origPath =
+                match cornerRadius with
+                | Some cr -> roundedRectPath r cr |> List.map (transformPathSeg m)
+                | None ->
+                    let (p0, p1, p2, p3) = transformRect m r
+                    [ MoveTo p0; LineTo p1; LineTo p2; LineTo p3; Close ]
+            let shiftedShadowPath = shadowPath |> List.map (translatePathSeg offsetX offsetY)
+            match pathBounds shiftedShadowPath with
+            | None -> ()
+            | Some (sx0, sy0, sx1, sy1) ->
+                let pad = max 0 (blurRadius * 3)
+                let cropX0 = max 0 (sx0 - pad)
+                let cropY0 = max 0 (sy0 - pad)
+                let cropX1 = min fb.W (sx1 + pad)
+                let cropY1 = min fb.H (sy1 + pad)
+                let cropW = cropX1 - cropX0
+                let cropH = cropY1 - cropY0
+                if cropW > 0 && cropH > 0 then
+                    let local = translatePathSeg (float -cropX0) (float -cropY0)
+                    let shifted = List.map local shiftedShadowPath
+                    let original = List.map local origPath
+#if RBT
+                    let pixels = rasterShadow cropW cropH blurRadius color inset shifted original
+#else
+                    let pixels = shadowPixels cropW cropH blurRadius color inset shifted original
+#endif
+                    let fpx = fb.Pixels
+                    for y = 0 to cropH - 1 do
+                        let srcRow = y * cropW
+                        let dstRow = (cropY0 + y) * fb.W + cropX0
+                        for x = 0 to cropW - 1 do
+                            let sc = pixels.[srcRow + x]
+                            if Pixel.a sc > 0uy then
+                                let i = dstRow + x
+                                let coverage =
+                                    match clip with
+                                    | None -> 255
+                                    | Some (left, top, w, h, mask) ->
+                                        let u = cropX0 + x - left
+                                        let v = cropY0 + y - top
+                                        if u < 0 || v < 0 || u >= w || v >= h then 0
+                                        else int mask.[v * w + u]
+                                if coverage <> 0 then
+                                    let dst = fpx.[i]
+                                    let src = blendPx sc dst
+                                    fpx.[i] <- if coverage = 255 then src else coveredPixel src dst coverage
+        | _ -> invalidArg "cmd" "expected a box shadow"
+
     let rec dispatchWithTransform (fb: Framebuffer) (m: Matrix3x2) (cmd: Cmd) =
         let isIdentity (m: Matrix3x2) =
             m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0 && m.DX = 0.0 && m.DY = 0.0
@@ -3151,59 +3278,7 @@ module Raster =
                                     spx.[iy * src.W + ix]
                             let index = y * fb.W + x
                             dpx.[index] <- blendPx pixel dpx.[index]
-        | BoxShadow (_, _, _, _, _, color, _, _) when color.A = 0uy -> ()
-        | BoxShadow (r, offsetX, offsetY, blurRadius, spread, color, inset, cornerRadius) ->
-            let spreadF = float spread
-            let shadowRect =
-                if inset then
-                    rect (float r.Pos.X + spreadF) (float r.Pos.Y + spreadF) (float r.Size.X - 2.0 * spreadF) (float r.Size.Y - 2.0 * spreadF)
-                else
-                    rect (float r.Pos.X - spreadF) (float r.Pos.Y - spreadF) (float r.Size.X + 2.0 * spreadF) (float r.Size.Y + 2.0 * spreadF)
-            let shadowCr =
-                match cornerRadius with
-                | Some cr ->
-                    let adj = if inset then float cr - spreadF else float cr + spreadF
-                    max 0.0 adj
-                | None -> 0.0
-            let shadowPath =
-                if shadowCr > 0.0 then roundedRectPath shadowRect (shadowCr * 1.0<px>) |> List.map (transformPathSeg m)
-                else
-                    let (p0, p1, p2, p3) = transformRect m shadowRect
-                    [ MoveTo p0; LineTo p1; LineTo p2; LineTo p3; Close ]
-            let origPath =
-                match cornerRadius with
-                | Some cr -> roundedRectPath r cr |> List.map (transformPathSeg m)
-                | None ->
-                    let (p0, p1, p2, p3) = transformRect m r
-                    [ MoveTo p0; LineTo p1; LineTo p2; LineTo p3; Close ]
-            let shiftedShadowPath = shadowPath |> List.map (translatePathSeg offsetX offsetY)
-            match pathBounds shiftedShadowPath with
-            | None -> ()
-            | Some (sx0, sy0, sx1, sy1) ->
-                let pad = max 0 (blurRadius * 3)
-                let cropX0 = max 0 (sx0 - pad)
-                let cropY0 = max 0 (sy0 - pad)
-                let cropX1 = min fb.W (sx1 + pad)
-                let cropY1 = min fb.H (sy1 + pad)
-                let cropW = cropX1 - cropX0
-                let cropH = cropY1 - cropY0
-                if cropW > 0 && cropH > 0 then
-                    let local = translatePathSeg (float -cropX0) (float -cropY0)
-                    let shifted = List.map local shiftedShadowPath
-                    let original = List.map local origPath
-#if RBT
-                    let pixels = rasterShadow cropW cropH blurRadius color inset shifted original
-#else
-                    let pixels = shadowPixels cropW cropH blurRadius color inset shifted original
-#endif
-                    let fpx = fb.Pixels
-                    for y = 0 to cropH - 1 do
-                        let srcRow = y * cropW
-                        let dstRow = (cropY0 + y) * fb.W + cropX0
-                        for x = 0 to cropW - 1 do
-                            let sc = pixels.[srcRow + x]
-                            if Pixel.a sc > 0uy then
-                                fpx.[dstRow + x] <- blendPx sc fpx.[dstRow + x]
+        | BoxShadow _ -> drawShadow fb m None cmd
         | DrawBorder (r, top, right, bottom, left, tl, tr, br, bl) ->
             let x0 = float r.Pos.X
             let y0 = float r.Pos.Y
@@ -3611,24 +3686,29 @@ module Raster =
                 | None ->
                     let contours = flattenPath clipSegs'
                     let struct (left, top, w, h) = maskBounds fb contours
-                    let tmp = copyRegion fb 0 0 fb.W fb.H
-                    cmds |> List.iter (dispatchWithTransformAA tmp m aaSamples)
-                    if w > 0 && h > 0 then
-                        let mask = buildMaskAA left top w h contours aaSamples fillRule
-                        let tpx = tmp.Pixels
-                        let fpx = fb.Pixels
-                        for y = 0 to h - 1 do
-                            let row = (top + y) * fb.W + left
-                            for x = 0 to w - 1 do
-                                let i = row + x
-                                let coverage = int mask.[y * w + x]
-                                if coverage = 255 then fpx.[i] <- tpx.[i]
-                                elif coverage > 0 then
-                                    let source = Pixel.toColor tpx.[i]
-                                    let original = Pixel.toColor fpx.[i]
-                                    let lerp (s: byte) (d: byte) = byte ((int s * coverage + int d * (255 - coverage) + 127) / 255)
-                                    fpx.[i] <- Pixel.fromColor { R = lerp source.R original.R; G = lerp source.G original.G; B = lerp source.B original.B; A = lerp source.A original.A }
-                    releaseTempFb tmp
+                    match cmds with
+                    | [BoxShadow _ as shadow] ->
+                        // The shadow is already a complete layer. Apply clip coverage
+                        // after blending against the backdrop, never before rounding.
+                        if w > 0 && h > 0 then
+                            let mask = buildMaskAA left top w h contours aaSamples fillRule
+                            drawShadow fb m (Some (left, top, w, h, mask)) shadow
+                    | _ ->
+                        let tmp = copyRegion fb 0 0 fb.W fb.H
+                        cmds |> List.iter (dispatchWithTransformAA tmp m aaSamples)
+                        if w > 0 && h > 0 then
+                            let mask = buildMaskAA left top w h contours aaSamples fillRule
+                            let tpx = tmp.Pixels
+                            let fpx = fb.Pixels
+                            for y = 0 to h - 1 do
+                                let row = (top + y) * fb.W + left
+                                for x = 0 to w - 1 do
+                                    let i = row + x
+                                    let coverage = int mask.[y * w + x]
+                                    if coverage = 255 then fpx.[i] <- tpx.[i]
+                                    elif coverage > 0 then
+                                        fpx.[i] <- coveredPixel tpx.[i] fpx.[i] coverage
+                        releaseTempFb tmp
             | Group (xform, opacity, cmds) ->
                 let combined = Matrix3x2.multiply xform m
                 if opacity >= 1.0 then

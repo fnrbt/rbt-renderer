@@ -29,7 +29,7 @@ let private checkBlit () =
 
 let private checkBlur () =
     let random = System.Random 427
-    for w,h,r in [1,1,0; 1,7,12; 9,1,2; 29,17,3; 33,21,8; 5,3,257] do
+    for w,h,r in [1,1,0; 1,7,12; 9,1,2; 29,17,3; 33,21,8; 32,6,0; 65,9,127; 64,4,128; 5,3,257] do
         let src = Array.init (w*h) (fun i ->
             if i % 7 < 3 then 0xffffffffu else uint32 (random.NextInt64(1L <<< 32)))
         if w >= 32 then
@@ -58,7 +58,7 @@ let private checkBackdrop () =
     for y in [-20.; -2.5; 28.25; 68.] do
         let path = [MoveTo(vec2 0. y); LineTo(vec2 25. (y+2.)); LineTo(vec2 12. (y+9.)); Close]
         let mask = Raster.buildClipMask w h (Raster.flattenPath path) EvenOdd
-        for filters in [[Blur 3; Brightness 0.8; Blur 1]; [DropShadow(2., -4., 2, Color.red)]; [Invert 0.25]] do
+        for filters in [[Blur 4]; [Blur 3; Brightness 0.8; Blur 1]; [DropShadow(2., -4., 2, Color.red)]; [Invert 0.25]] do
             let filtered = Raster.applyFilters w h filters (Array.copy pixels)
             let actual = Array.copy pixels
             let fb = Framebuffer.ofArray actual w h
@@ -73,6 +73,17 @@ let private checkBackdrop () =
         if shape <> Some (w,h) then failwith "custom pass did not receive the whole frame"
 
 let private checkShadowReuse () =
+    let clip = [MoveTo(vec2 5.25 7.); LineTo(vec2 55. 12.); LineTo(vec2 12. 53.5); Close]
+    let render cmds =
+        let fb = Framebuffer.create 60 60 (Color.rgba 34uy 152uy 55uy 101uy)
+        Raster.dispatchWithTransformAA fb (Matrix3x2.translate 0.5 -3.) 4 (Clip(clip, EvenOdd, cmds))
+        Framebuffer.snapshot fb
+    for inset in [true; false] do
+        let shadow = BoxShadow(rect 10. 12. 32. 39., 2., 3., 3, 0.<px>,
+                               Color.rgba 130uy 11uy 97uy 143uy, inset, Some 4.<px>)
+        // Empty group forces the general layer path without changing pixels.
+        if render [shadow] <> render [shadow; Group(Matrix3x2.identity, 1., [])] then
+            failwithf "clipped shadow differs from isolated layer: inset=%b" inset
     let draw background offset a inset radius blur =
         let fb = Framebuffer.create 124 100 background
         let shadow = BoxShadow(rect 13.25 18. 69. 43., 2., 3., blur, 0.<px>,
