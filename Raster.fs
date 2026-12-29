@@ -558,17 +558,49 @@ module Raster =
                     let stepX = dx * invLen2
                     let p0x = float p0.X
                     let p0y = float p0.Y
-                    for py = y0 to y1 - 1 do
-                        let row = py * fb.W
-                        let mutable tRaw = ((float x0 - p0x) * dx + (float py - p0y) * dy) * invLen2
-                        for pxX = x0 to x1 - 1 do
+                    if dx = 0.0 then
+                        // Vertical: t is constant along a scanline.
+                        for py = y0 to y1 - 1 do
+                            let row = py * fb.W
+                            let tRaw = ((float x0 - p0x) * dx + (float py - p0y) * dy) * invLen2
                             let premul = sampleGradientStopsSortedPremul sorted (applySpread spread tRaw)
                             let a = Pixel.a premul
                             if a = 255uy then
-                                px.[row + pxX] <- premul
+                                Framebuffer.fill fb (row + x0) (x1 - x0) premul
                             elif a > 0uy then
-                                px.[row + pxX] <- blendPx premul px.[row + pxX]
-                            tRaw <- tRaw + stepX
+#if !RBT && !FABLE_COMPILER
+                                // Color and alpha are interpolated and rounded separately, so
+                                // a channel can exceed alpha by one. blendRect requires
+                                // channels <= alpha; keep the scalar result otherwise.
+                                if Pixel.r premul <= a && Pixel.g premul <= a && Pixel.b premul <= a then
+                                    blendRect px fb.W x0 py x1 (py + 1) premul
+                                else
+                                    for pxX = x0 to x1 - 1 do
+                                        px.[row + pxX] <- blendPx premul px.[row + pxX]
+#else
+                                for pxX = x0 to x1 - 1 do
+                                    px.[row + pxX] <- blendPx premul px.[row + pxX]
+#endif
+                    else
+                        // Horizontal: every scanline samples the same colors. If the
+                        // first is fully opaque, the rest are copies of it.
+                        let mutable copyFirstRow = (dy = 0.0)
+                        for py = y0 to y1 - 1 do
+                            let row = py * fb.W
+                            if copyFirstRow && py > y0 then
+                                Framebuffer.blit fb (y0 * fb.W + x0) fb (row + x0) (x1 - x0)
+                            else
+                                let mutable tRaw = ((float x0 - p0x) * dx + (float py - p0y) * dy) * invLen2
+                                for pxX = x0 to x1 - 1 do
+                                    let premul = sampleGradientStopsSortedPremul sorted (applySpread spread tRaw)
+                                    let a = Pixel.a premul
+                                    if a = 255uy then
+                                        px.[row + pxX] <- premul
+                                    else
+                                        copyFirstRow <- false
+                                        if a > 0uy then
+                                            px.[row + pxX] <- blendPx premul px.[row + pxX]
+                                    tRaw <- tRaw + stepX
             | RadialGradient (center, radius, stops, spread) ->
                 let sorted = stops |> List.sortBy (fun s -> s.Offset) |> List.toArray
                 let r = float radius
