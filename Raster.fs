@@ -1927,33 +1927,50 @@ module Raster =
                         if srcA > 0uy then
                             let a = float srcA / 255.0 * float shadowColor.A / 255.0
                             shadow.[y * w + x] <- Pixel.fromColorPremul (Color.rgba shadowColor.R shadowColor.G shadowColor.B (byte (a * 255.0)))
-            let blurred = boxBlur shadow w h blurRadius
+            blurInPlace shadow w h blurRadius
             // Composite: shadow behind content
-            let result = Array.copy blurred
             for i = 0 to w * h - 1 do
                 if Pixel.a px.[i] > 0uy then
-                    result.[i] <- blendPx px.[i] result.[i]
-            result
+                    shadow.[i] <- blendPx px.[i] shadow.[i]
+            shadow
 
     let applyFilters (w: int) (h: int) (filters: Filter list) (px: uint32[]) =
         filters |> List.fold (fun acc f -> applyFilter w h acc f) px
 
+    // The caller gives up px, so a leading blur can overwrite it.
+    let private applyFiltersOwned (w: int) (h: int) (filters: Filter list) (px: uint32[]) =
+        match filters with
+        | Blur radius :: rest ->
+            blurInPlace px w h radius
+            applyFilters w h rest px
+        | _ -> applyFilters w h filters px
+
+    // Scan inward from the edges; pixels already inside the bounds cannot
+    // extend them and need not be read.
     let private tryAlphaBounds (fb: Framebuffer) =
         let px = fb.Pixels
-        let mutable minX = fb.W
-        let mutable minY = fb.H
-        let mutable maxX = -1
-        let mutable maxY = -1
-        for y = 0 to fb.H - 1 do
-            let row = y * fb.W
-            for x = 0 to fb.W - 1 do
-                if Pixel.a px.[row + x] > 0uy then
-                    if x < minX then minX <- x
-                    if y < minY then minY <- y
-                    if x > maxX then maxX <- x
-                    if y > maxY then maxY <- y
-        if maxX < minX || maxY < minY then None
-        else Some (minX, minY, maxX, maxY)
+        let w = fb.W
+        let mutable first = 0
+        let mutable last = w * fb.H - 1
+        while first <= last && Pixel.a px.[first] = 0uy do first <- first + 1
+        if first > last then None
+        else
+            while Pixel.a px.[last] = 0uy do last <- last - 1
+            let minY = first / w
+            let maxY = last / w
+            let mutable minX = first - minY * w
+            let mutable maxX = last - maxY * w
+            for y = minY to maxY do
+                let row = y * w
+                let mutable x = 0
+                while x < minX do
+                    if Pixel.a px.[row + x] > 0uy then minX <- x
+                    x <- x + 1
+                x <- w - 1
+                while x > maxX do
+                    if Pixel.a px.[row + x] > 0uy then maxX <- x
+                    x <- x - 1
+            Some (minX, minY, maxX, maxY)
 
     let private filterExpansion (filters: Filter list) =
         let mutable expansion = 0
@@ -1995,47 +2012,44 @@ module Raster =
                     let crop = Array.zeroCreate<uint32> (fb.W * rows)
                     Framebuffer.blit fb first (Framebuffer.ofArray crop fb.W rows) 0 crop.Length
                     crop
-            let filtered =
-                match filters with
-                | Blur radius :: rest ->
-                    blurInPlace snapshot fb.W rows radius
-                    applyFilters fb.W rows rest snapshot
-                | _ -> applyFilters fb.W rows filters snapshot
+            let filtered = applyFiltersOwned fb.W rows filters snapshot
             let pixels = fb.Pixels
             for i = first to last do
                 if mask.[i] > 0uy then pixels.[i] <- filtered.[i - first]
 
     let private compositeFilteredLayer (fb: Framebuffer) (filters: Filter list) (tmp: Framebuffer) =
         let fpx = fb.Pixels
-        match filterExpansion filters, tryAlphaBounds tmp with
-        | Some pad, Some (minX, minY, maxX, maxY) ->
-            let x0 = max 0 (minX - pad)
-            let y0 = max 0 (minY - pad)
-            let x1 = min (fb.W - 1) (maxX + pad)
-            let y1 = min (fb.H - 1) (maxY + pad)
-            let cw = x1 - x0 + 1
-            let ch = y1 - y0 + 1
-            if cw > 0 && ch > 0 then
-                let crop = Array.zeroCreate<uint32> (cw * ch)
-                let target = Framebuffer.ofArray crop cw ch
-                for y = 0 to ch - 1 do
-                    Framebuffer.blit tmp ((y0 + y) * tmp.W + x0) target (y * cw) cw
-                let filtered = applyFilters cw ch filters crop
-                for y = 0 to ch - 1 do
-                    let srcRow = y * cw
-                    let dstRow = (y0 + y) * fb.W + x0
-                    for x = 0 to cw - 1 do
-                        let sc = filtered.[srcRow + x]
-                        if Pixel.a sc > 0uy then
-                            fpx.[dstRow + x] <- blendPx sc fpx.[dstRow + x]
-        | None, _
-        | _, Some _ ->
-            let filtered = applyFilters fb.W fb.H filters (Framebuffer.snapshot tmp)
+        match filterExpansion filters with
+        | Some pad ->
+            match tryAlphaBounds tmp with
+            | Some (minX, minY, maxX, maxY) ->
+                let x0 = max 0 (minX - pad)
+                let y0 = max 0 (minY - pad)
+                let x1 = min (fb.W - 1) (maxX + pad)
+                let y1 = min (fb.H - 1) (maxY + pad)
+                let cw = x1 - x0 + 1
+                let ch = y1 - y0 + 1
+                if cw > 0 && ch > 0 then
+                    let crop = Array.zeroCreate<uint32> (cw * ch)
+                    let target = Framebuffer.ofArray crop cw ch
+                    for y = 0 to ch - 1 do
+                        Framebuffer.blit tmp ((y0 + y) * tmp.W + x0) target (y * cw) cw
+                    let filtered = applyFiltersOwned cw ch filters crop
+                    for y = 0 to ch - 1 do
+                        let srcRow = y * cw
+                        let dstRow = (y0 + y) * fb.W + x0
+                        for x = 0 to cw - 1 do
+                            let sc = filtered.[srcRow + x]
+                            if Pixel.a sc > 0uy then
+                                fpx.[dstRow + x] <- blendPx sc fpx.[dstRow + x]
+            | None -> ()
+        | None ->
+            // Custom passes observe the entire surface, even an empty one.
+            let filtered = applyFiltersOwned fb.W fb.H filters (Framebuffer.snapshot tmp)
             for i = 0 to fb.Px.Length - 1 do
                 let sc = filtered.[i]
                 if Pixel.a sc > 0uy then
                     fpx.[i] <- blendPx sc fpx.[i]
-        | Some _, None -> ()
 
     // ── Transform-aware dispatch ──
 
