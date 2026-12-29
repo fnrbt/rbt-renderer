@@ -676,8 +676,7 @@ module Raster =
         let dy = ay - by
         dx * dx + dy * dy
 
-    let flattenQuad (x0: float) (y0: float) (cx: float) (cy: float) (x1: float) (y1: float) (tol: float) =
-        let acc = ResizeArray<float * float>()
+    let private appendQuad (acc: ResizeArray<float * float>) (x0: float) (y0: float) (cx: float) (cy: float) (x1: float) (y1: float) (tol: float) =
         let rec sub x0 y0 cx cy x1 y1 depth =
             let mx = (x0 + 2.0 * cx + x1) / 4.0
             let my = (y0 + 2.0 * cy + y1) / 4.0
@@ -693,10 +692,13 @@ module Raster =
                 sub x0 y0 q0x q0y mx2 my2 (depth + 1)
                 sub mx2 my2 q1x q1y x1 y1 (depth + 1)
         sub x0 y0 cx cy x1 y1 0
+
+    let flattenQuad x0 y0 cx cy x1 y1 tol =
+        let acc = ResizeArray<float * float>()
+        appendQuad acc x0 y0 cx cy x1 y1 tol
         acc
 
-    let flattenCubic (x0: float) (y0: float) (c1x: float) (c1y: float) (c2x: float) (c2y: float) (x1: float) (y1: float) (tol: float) =
-        let acc = ResizeArray<float * float>()
+    let private appendCubic (acc: ResizeArray<float * float>) (x0: float) (y0: float) (c1x: float) (c1y: float) (c2x: float) (c2y: float) (x1: float) (y1: float) (tol: float) =
         let rec sub x0 y0 c1x c1y c2x c2y x1 y1 depth =
             let mx = (x0 + 3.0 * c1x + 3.0 * c2x + x1) / 8.0
             let my = (y0 + 3.0 * c1y + 3.0 * c2y + y1) / 8.0
@@ -718,6 +720,10 @@ module Raster =
                 sub x0 y0 ab_x ab_y abc_x abc_y mid_x mid_y (depth + 1)
                 sub mid_x mid_y bcd_x bcd_y cd_x cd_y x1 y1 (depth + 1)
         sub x0 y0 c1x c1y c2x c2y x1 y1 0
+
+    let flattenCubic x0 y0 c1x c1y c2x c2y x1 y1 tol =
+        let acc = ResizeArray<float * float>()
+        appendCubic acc x0 y0 c1x c1y c2x c2y x1 y1 tol
         acc
 
     let flattenArc (sx: float) (sy: float) (rx: float) (ry: float) (rotation: float) (largeArc: bool) (sweep: bool) (ex: float) (ey: float) (tol: float) =
@@ -795,12 +801,10 @@ module Raster =
                 cur.Add(nx, ny)
                 cx <- nx; cy <- ny
             | QuadTo (cp, pt) ->
-                let pts = flattenQuad cx cy (float cp.X) (float cp.Y) (float pt.X) (float pt.Y) 0.5
-                for p in pts do cur.Add(p)
+                appendQuad cur cx cy (float cp.X) (float cp.Y) (float pt.X) (float pt.Y) 0.5
                 cx <- float pt.X; cy <- float pt.Y
             | CubicTo (c1, c2, pt) ->
-                let pts = flattenCubic cx cy (float c1.X) (float c1.Y) (float c2.X) (float c2.Y) (float pt.X) (float pt.Y) 0.5
-                for p in pts do cur.Add(p)
+                appendCubic cur cx cy (float c1.X) (float c1.Y) (float c2.X) (float c2.Y) (float pt.X) (float pt.Y) 0.5
                 cx <- float pt.X; cy <- float pt.Y
             | ArcTo (rx, ry, rot, la, sw, pt) ->
                 let pts = flattenArc cx cy (float rx) (float ry) rot la sw (float pt.X) (float pt.Y) 0.5
@@ -1329,6 +1333,17 @@ module Raster =
     let internal fillGlyphAA fb contours paint samples =
         scanlinePaintAA true fb contours paint samples NonZero
 
+#if RBT
+    let private sortMaskHits (hits: ResizeArray<struct (float * int)>) =
+        ResizeArray.sortInPlaceBy (fun struct (x, _) -> x) hits
+#else
+    let private compareMaskHits =
+        System.Comparison<struct (float * int)>(fun struct (a, _) struct (b, _) -> compare a b)
+
+    let private sortMaskHits (hits: ResizeArray<struct (float * int)>) =
+        hits.Sort compareMaskHits
+#endif
+
     let private buildMaskAA left top (w: int) (h: int) (contours: (float * float) list list) (samples: int) (fillRule: FillRule) : byte[] =
         let mask = Array.zeroCreate (w * h)
         let mutable minY = top + h
@@ -1368,41 +1383,37 @@ module Raster =
                     if coverage.[x] > 0.0 then
                         mask.[(row - top) * w + x] <- byte (min 255.0 (255.0 * min 1.0 (coverage.[x] / float n)))
         | NonZero ->
-            let crossings = ResizeArray<float * int>()
+            let edges = ResizeArray<struct (float * float * float * float)>()
+            let hits = ResizeArray<struct (float * int)>()
             for row = minY to maxY do
                 Array.fill coverage 0 w 0.0
+                // Walk the linked contours once per row, not once per sample.
+                // Keep endpoint order for bit-exact device-space interpolation.
+                edges.Clear()
+                for contour in contours do
+                    let mutable pts = contour
+                    while not pts.IsEmpty && not pts.Tail.IsEmpty do
+                        let x0, y0 = pts.Head
+                        pts <- pts.Tail
+                        let x1, y1 = pts.Head
+                        if min y0 y1 < float row + 1.0 && max y0 y1 > float row && y0 <> y1 then
+                            edges.Add(struct (x0, y0, x1, y1))
                 for s = 0 to n - 1 do
-                    crossings.Clear()
+                    hits.Clear()
                     let scanY = float row + (float s + 0.5) / float n
-                    for contour in contours do
-                        let mutable pts = contour
-                        while not pts.IsEmpty && not pts.Tail.IsEmpty do
-                            let (x0, y0) = pts.Head
-                            let (x1, y1) = pts.Tail.Head
-                            if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
-                                let t = (scanY - y0) / (y1 - y0)
-                                let xHit = x0 + t * (x1 - x0)
-                                let dir = if y0 < y1 then 1 else -1
-                                crossings.Add(xHit, dir)
-                            pts <- pts.Tail
-                    sortCrossings crossings
+                    for i = 0 to edges.Count - 1 do
+                        let struct (x0, y0, x1, y1) = edges.[i]
+                        if (y0 <= scanY) <> (y1 <= scanY) then
+                            let t = (scanY - y0) / (y1 - y0)
+                            hits.Add(struct (x0 + t * (x1 - x0), if y0 < y1 then 1 else -1))
+                    sortMaskHits hits
                     let mutable winding = 0
-                    let mutable j = 0
-                    while j < crossings.Count do
-                        let (xHit, dir) = crossings.[j]
-                        let prevWinding = winding
+                    let mutable spanStart = 0.0
+                    for j = 0 to hits.Count - 1 do
+                        let struct (xHit, dir) = hits.[j]
+                        if winding = 0 then spanStart <- xHit
                         winding <- winding + dir
-                        if prevWinding = 0 && winding <> 0 then
-                            let spanStart = xHit
-                            j <- j + 1
-                            while j < crossings.Count && winding <> 0 do
-                                let (xh2, d2) = crossings.[j]
-                                winding <- winding + d2
-                                if winding = 0 then
-                                    addSpanCoverageAt left coverage w spanStart xh2
-                                j <- j + 1
-                        else
-                            j <- j + 1
+                        if winding = 0 then addSpanCoverageAt left coverage w spanStart xHit
                 for x = 0 to w - 1 do
                     if coverage.[x] > 0.0 then
                         mask.[(row - top) * w + x] <- byte (min 255.0 (255.0 * min 1.0 (coverage.[x] / float n)))
@@ -2774,9 +2785,9 @@ module Raster =
             let outline = Text.glyphOutline run.Font glyph
             if not outline.IsEmpty then
                 let scale = run.FontSize / Text.unitsPerEm run.Font
-                let contours =
-                    outline |> List.map (Text.translatePathSeg x y scale >> transformPathSeg m)
-                            |> flattenPath |> darkenGlyph run.FontSize
+                let local = Text.translatePathSeg x y scale
+                let transform = if m.DX = 0.0 && m.DY = 0.0 then local else local >> transformPathSeg m
+                let contours = outline |> List.map transform |> flattenPath |> darkenGlyph run.FontSize
                 let mutable left, top = fb.W, fb.H
                 let mutable right, bottom = 0, 0
                 for contour in contours do
