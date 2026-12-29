@@ -1937,8 +1937,19 @@ module Raster =
 
     // ── Filter functions ──
 
+    // A channel sum is at most 255*d. Rounding the reciprocal up adds
+    // less than 255*d/2^56 < 1/d for every window fitting an int sum.
+    // Thus truncation stays exact, and the product fits in 64 bits.
+    let private blurReciprocal radius =
+        let d = uint64 (radius * 2 + 1)
+        ((1UL <<< 56) + d - 1UL) / d
+
+    let inline private blurAverage scale b g r a =
+        let inline channel (sum: int) = byte ((uint64 sum * scale) >>> 56)
+        Pixel.pack (channel b) (channel g) (channel r) (channel a)
+
     let boxBlurHInto (src: uint32[]) (dst: uint32[]) (w: int) (h: int) (radius: int) =
-        let d = radius * 2 + 1
+        let scale = blurReciprocal radius
         for y = 0 to h - 1 do
             let mutable rSum = 0
             let mutable gSum = 0
@@ -1952,20 +1963,23 @@ module Raster =
                 gSum <- gSum + int (Pixel.g c)
                 bSum <- bSum + int (Pixel.b c)
                 aSum <- aSum + int (Pixel.a c)
-            dst.[rowOff] <- Pixel.pack (byte (bSum / d)) (byte (gSum / d)) (byte (rSum / d)) (byte (aSum / d))
+            let mutable pixel = blurAverage scale bSum gSum rSum aSum
+            dst.[rowOff] <- pixel
             for x = 1 to w - 1 do
                 let addX = min (w - 1) (x + radius)
                 let remX = max 0 (x - radius - 1)
                 let ac = src.[rowOff + addX]
                 let rc = src.[rowOff + remX]
-                rSum <- rSum + int (Pixel.r ac) - int (Pixel.r rc)
-                gSum <- gSum + int (Pixel.g ac) - int (Pixel.g rc)
-                bSum <- bSum + int (Pixel.b ac) - int (Pixel.b rc)
-                aSum <- aSum + int (Pixel.a ac) - int (Pixel.a rc)
-                dst.[rowOff + x] <- Pixel.pack (byte (bSum / d)) (byte (gSum / d)) (byte (rSum / d)) (byte (aSum / d))
+                if ac <> rc then
+                    rSum <- rSum + int (Pixel.r ac) - int (Pixel.r rc)
+                    gSum <- gSum + int (Pixel.g ac) - int (Pixel.g rc)
+                    bSum <- bSum + int (Pixel.b ac) - int (Pixel.b rc)
+                    aSum <- aSum + int (Pixel.a ac) - int (Pixel.a rc)
+                    pixel <- blurAverage scale bSum gSum rSum aSum
+                dst.[rowOff + x] <- pixel
 
     let boxBlurVInto (src: uint32[]) (dst: uint32[]) (w: int) (h: int) (radius: int) =
-        let d = radius * 2 + 1
+        let scale = blurReciprocal radius
         for x = 0 to w - 1 do
             let mutable rSum = 0
             let mutable gSum = 0
@@ -1978,17 +1992,20 @@ module Raster =
                 gSum <- gSum + int (Pixel.g c)
                 bSum <- bSum + int (Pixel.b c)
                 aSum <- aSum + int (Pixel.a c)
-            dst.[x] <- Pixel.pack (byte (bSum / d)) (byte (gSum / d)) (byte (rSum / d)) (byte (aSum / d))
+            let mutable pixel = blurAverage scale bSum gSum rSum aSum
+            dst.[x] <- pixel
             for y = 1 to h - 1 do
                 let addY = min (h - 1) (y + radius)
                 let remY = max 0 (y - radius - 1)
                 let ac = src.[addY * w + x]
                 let rc = src.[remY * w + x]
-                rSum <- rSum + int (Pixel.r ac) - int (Pixel.r rc)
-                gSum <- gSum + int (Pixel.g ac) - int (Pixel.g rc)
-                bSum <- bSum + int (Pixel.b ac) - int (Pixel.b rc)
-                aSum <- aSum + int (Pixel.a ac) - int (Pixel.a rc)
-                dst.[y * w + x] <- Pixel.pack (byte (bSum / d)) (byte (gSum / d)) (byte (rSum / d)) (byte (aSum / d))
+                if ac <> rc then
+                    rSum <- rSum + int (Pixel.r ac) - int (Pixel.r rc)
+                    gSum <- gSum + int (Pixel.g ac) - int (Pixel.g rc)
+                    bSum <- bSum + int (Pixel.b ac) - int (Pixel.b rc)
+                    aSum <- aSum + int (Pixel.a ac) - int (Pixel.a rc)
+                    pixel <- blurAverage scale bSum gSum rSum aSum
+                dst.[y * w + x] <- pixel
 
     // A private raster (e.g. a shadow mask) is already a writable first
     // buffer. Only filters whose input must survive need to copy it.

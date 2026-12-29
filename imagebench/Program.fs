@@ -27,6 +27,27 @@ let private checkBlit () =
                 Raster.dispatchWithTransform dst (Matrix3x2.translate x y) (Blit(src, vec2 0. 0., opacity))
                 if actual <> expected then failwithf "blit shared=%b offset=%g,%g opacity=%g" shared x y opacity
 
+let private checkBlur () =
+    let random = System.Random 427
+    for w,h,r in [1,1,0; 1,7,12; 9,1,2; 29,17,3; 33,21,8; 5,3,257] do
+        let src = Array.init (w*h) (fun i ->
+            if i % 7 < 3 then 0xffffffffu else uint32 (random.NextInt64(1L <<< 32)))
+        let dst = Array.zeroCreate src.Length
+        for horizontal in [true; false] do
+            (if horizontal then Raster.boxBlurHInto else Raster.boxBlurVInto) src dst w h r
+            for i = 0 to src.Length - 1 do
+                let channel shift =
+                    let mutable sum = 0
+                    for k = -r to r do
+                        let x,y = i % w, i / w
+                        let j =
+                            if horizontal then y*w + max 0 (min (w-1) (x+k))
+                            else max 0 (min (h-1) (y+k))*w + x
+                        sum <- sum + int (byte (src.[j] >>> shift))
+                    byte (sum / (2*r+1))
+                if dst.[i] <> Pixel.pack (channel 0) (channel 8) (channel 16) (channel 24) then
+                    failwithf "blur horizontal=%b radius=%d pixel=%d" horizontal r i
+
 let private checkBackdrop () =
     let w, h = 29, 73
     let pixels = Array.init (w*h) (fun i -> if i % 7 = 0 then 0u else 0xff000000u ||| uint32 (i * 4093))
@@ -71,6 +92,8 @@ let private checkShadowReuse () =
 let main args =
     let useGl = args |> Array.contains "--gl"
     if not useGl then
+        checkBlur ()
+        printfn "box blur: ok"
         checkShadowReuse ()
         printfn "shadow reuse: ok"
         checkBackdrop ()
