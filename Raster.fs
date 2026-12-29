@@ -1973,12 +1973,11 @@ module Raster =
 
     let boxBlurHInto (src: uint32[]) (dst: uint32[]) (w: int) (h: int) (radius: int) =
         let scale = blurReciprocal radius
-        for y = 0 to h - 1 do
+        let blurRow rowOff =
             let mutable rSum = 0
             let mutable gSum = 0
             let mutable bSum = 0
             let mutable aSum = 0
-            let rowOff = y * w
             for kx = -radius to radius do
                 let sx = max 0 (min (w - 1) kx)
                 let c = src.[rowOff + sx]
@@ -2000,6 +1999,18 @@ module Raster =
                     aSum <- aSum + int (Pixel.a ac) - int (Pixel.a rc)
                     pixel <- blurAverage scale bSum gSum rSum aSum
                 dst.[rowOff + x] <- pixel
+        for y = 0 to h - 1 do
+            let offset = y * w
+#if !RBT
+            // A flat-sided shadow often has hundreds of identical rows.
+            if y > 0 && w >= 32 && not (obj.ReferenceEquals(src,dst))
+               && System.MemoryExtensions.SequenceEqual<uint32>(
+                    System.ReadOnlySpan<uint32>(src, offset - w, w),
+                    System.ReadOnlySpan<uint32>(src, offset, w)) then
+                System.Array.Copy(dst, offset - w, dst, offset, w)
+            else
+#endif
+                blurRow offset
 
     let boxBlurVInto (src: uint32[]) (dst: uint32[]) (w: int) (h: int) (radius: int) =
         let scale = blurReciprocal radius
@@ -2978,7 +2989,7 @@ module Raster =
         new System.Threading.ThreadLocal<ResizeArray<ShadowKey * uint32[]>>(fun () -> ResizeArray())
 
     let private shadowPixels w h radius color inset shifted original =
-        // Limit each thread to eight shadows and 8 MiB of pixel storage.
+        // Budget clipped variants by area (8 MiB); cap tiny entries separately.
         if radius <= 0 || w * h > 524288 then rasterShadow w h radius color inset shifted original
         else
             let cache = shadowCache.Value
@@ -2993,7 +3004,7 @@ module Raster =
                 i <- i + 1
             if hit >= 0 then snd cache.[hit]
             else
-                while cache.Count >= 8 || total > 2097152 do
+                while cache.Count >= 32 || total > 2097152 do
                     total <- total - (snd cache.[0]).Length
                     cache.RemoveAt 0
                 let pixels = rasterShadow w h radius color inset shifted original

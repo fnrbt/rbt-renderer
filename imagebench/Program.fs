@@ -32,6 +32,10 @@ let private checkBlur () =
     for w,h,r in [1,1,0; 1,7,12; 9,1,2; 29,17,3; 33,21,8; 5,3,257] do
         let src = Array.init (w*h) (fun i ->
             if i % 7 < 3 then 0xffffffffu else uint32 (random.NextInt64(1L <<< 32)))
+        if w >= 32 then
+            // Identical rows followed by a one-channel change at the far edge.
+            for y = 1 to 3 do Array.blit src 0 src (y*w) w
+            src.[4*w-1] <- src.[4*w-1] ^^^ 0xffu
         let dst = Array.zeroCreate src.Length
         for horizontal in [true; false] do
             (if horizontal then Raster.boxBlurHInto else Raster.boxBlurVInto) src dst w h r
