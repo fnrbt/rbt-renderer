@@ -64,6 +64,21 @@ let run () =
         if mask.[0] <> 0uy || mask.[8 * 16 + 8] <> 255uy then
             failwith "Clip must exclude the exterior and cover the interior"
 
+        // Identical coverage across rows must still sample paint in device
+        // space. The half-covered edge scales alpha before byte truncation.
+        let diagonal =
+            LinearGradient (vec2 0. 0., vec2 16. 16.,
+                            [ { Offset = 0.; StopColor = Color.black }
+                              { Offset = 1.; StopColor = Color.white } ], Pad)
+        let stripe = [[ 7.5,3.; 10.,3.; 10.,12.; 7.5,12.; 7.5,3. ]]
+        let shaded = render diagonal stripe
+        let translucent = render (Solid tint) stripe
+        for y in 3..11 do
+            if shaded.[y * 16 + 8] <> Pixel.fromColorPremul (Raster.samplePaintAt diagonal 8 y) then
+                failwithf "Gradient lost device position at row %d: %A" y rule
+            if Pixel.a translucent.[y * 16 + 7] <> 50uy then
+                failwithf "Half-coverage alpha rounded too early: %A" rule
+
         // A fractional hole interrupts a run of straight sides, then widens.
         // Splitting the outside edges at each row forces independent sampling.
         let hole = [ 5.25,5.5; 5.25,8.; 4.,10.; 10.,10.; 10.,5.5; 5.25,5.5 ]

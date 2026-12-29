@@ -879,20 +879,6 @@ module Raster =
 
     // ── Scanline fill ──
 
-    let private sortXs (xs: ResizeArray<float>) =
-#if RBT
-        ResizeArray.sortInPlaceBy id xs
-#else
-        xs.Sort()
-#endif
-
-    let private sortCrossings (crossings: ResizeArray<float * int>) =
-#if RBT
-        ResizeArray.sortInPlaceBy fst crossings
-#else
-        crossings.Sort(fun (a, _) (b, _) -> compare a b)
-#endif
-
 #if RBT
     let private sortMaskHits (hits: ResizeArray<struct (float * int)>) =
         ResizeArray.sortInPlaceBy (fun struct (x, _) -> x) hits
@@ -1025,204 +1011,10 @@ module Raster =
         let alpha offset (opacity: byte) (coverage: byte) =
             byte ((int table.[offset + int coverage] * int opacity + 127) / 255)
 
-    let private scanlineSolidAA glyph (fb: Framebuffer) (contours: (float * float) list list) (c: Color) (samples: int) (fillRule: FillRule) =
-        let offset = if glyph then TextCoverage.row c * 256 else 0
-        let mutable minY = fb.H
-        let mutable maxY = 0
-        for contour in contours do
-            for (_, y) in contour do
-                let iy = int y
-                if iy < minY then minY <- iy
-                if iy > maxY then maxY <- iy
-        minY <- max 0 minY
-        maxY <- min (fb.H - 1) maxY
-        let n = max 1 samples
-        let coverage = Array.zeroCreate<float> fb.W
-        match fillRule with
-        | EvenOdd ->
-            let xs = ResizeArray<float>()
-            for row = minY to maxY do
-                Array.fill coverage 0 fb.W 0.0
-                for s = 0 to n - 1 do
-                    xs.Clear()
-                    let scanY = float row + (float s + 0.5) / float n
-                    for contour in contours do
-                        let mutable pts = contour
-                        while not pts.IsEmpty && not pts.Tail.IsEmpty do
-                            let (x0, y0) = pts.Head
-                            let (x1, y1) = pts.Tail.Head
-                            if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
-                                let t = (scanY - y0) / (y1 - y0)
-                                xs.Add(x0 + t * (x1 - x0))
-                            pts <- pts.Tail
-                    sortXs xs
-                    let mutable j = 0
-                    while j + 1 < xs.Count do
-                        addSpanCoverage coverage fb.W xs.[j] xs.[j + 1]
-                        j <- j + 2
-                for x = 0 to fb.W - 1 do
-                    if coverage.[x] > 0.0 then
-                        let a = min 1.0 (coverage.[x] / float n)
-                        let alpha =
-                            if glyph then TextCoverage.alpha offset c.A (byte (255.0 * a))
-                            else byte (float c.A * a)
-                        putPixel fb x row { c with A = alpha }
-        | NonZero ->
-            let crossings = ResizeArray<float * int>()
-            for row = minY to maxY do
-                Array.fill coverage 0 fb.W 0.0
-                for s = 0 to n - 1 do
-                    crossings.Clear()
-                    let scanY = float row + (float s + 0.5) / float n
-                    for contour in contours do
-                        let mutable pts = contour
-                        while not pts.IsEmpty && not pts.Tail.IsEmpty do
-                            let (x0, y0) = pts.Head
-                            let (x1, y1) = pts.Tail.Head
-                            if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
-                                let t = (scanY - y0) / (y1 - y0)
-                                let xHit = x0 + t * (x1 - x0)
-                                let dir = if y0 < y1 then 1 else -1
-                                crossings.Add(xHit, dir)
-                            pts <- pts.Tail
-                    sortCrossings crossings
-                    let mutable winding = 0
-                    let mutable j = 0
-                    while j < crossings.Count do
-                        let (xHit, dir) = crossings.[j]
-                        let prevWinding = winding
-                        winding <- winding + dir
-                        if prevWinding = 0 && winding <> 0 then
-                            let spanStart = xHit
-                            j <- j + 1
-                            while j < crossings.Count && winding <> 0 do
-                                let (xh2, d2) = crossings.[j]
-                                winding <- winding + d2
-                                if winding = 0 then
-                                    addSpanCoverage coverage fb.W spanStart xh2
-                                j <- j + 1
-                        else
-                            j <- j + 1
-                for x = 0 to fb.W - 1 do
-                    if coverage.[x] > 0.0 then
-                        let a = min 1.0 (coverage.[x] / float n)
-                        let alpha =
-                            if glyph then TextCoverage.alpha offset c.A (byte (255.0 * a))
-                            else byte (float c.A * a)
-                        putPixel fb x row { c with A = alpha }
-
-    let scanlineFillAA fb contours c samples fillRule =
-        scanlineSolidAA false fb contours c samples fillRule
-
-    let private scanlinePaintAA glyph (fb: Framebuffer) (contours: (float * float) list list) (paint: Paint) (samples: int) (fillRule: FillRule) =
-        match paint with
-        | NoPaint -> ()
-        | Solid c -> scanlineSolidAA glyph fb contours c samples fillRule
-        | LinearGradient _ | RadialGradient _ | ConicGradient _ | FocalRadialGradient _ | TilingPaint _ | ImagePaint _ ->
-            let mutable minY = fb.H
-            let mutable maxY = 0
-            for contour in contours do
-                for (_, y) in contour do
-                    let iy = int y
-                    if iy < minY then minY <- iy
-                    if iy > maxY then maxY <- iy
-            minY <- max 0 minY
-            maxY <- min (fb.H - 1) maxY
-            let n = max 1 samples
-            let coverage = Array.zeroCreate<float> fb.W
-            match fillRule with
-            | EvenOdd ->
-                let xs = ResizeArray<float>()
-                for row = minY to maxY do
-                    Array.fill coverage 0 fb.W 0.0
-                    for s = 0 to n - 1 do
-                        xs.Clear()
-                        let scanY = float row + (float s + 0.5) / float n
-                        for contour in contours do
-                            let mutable pts = contour
-                            while not pts.IsEmpty && not pts.Tail.IsEmpty do
-                                let (x0, y0) = pts.Head
-                                let (x1, y1) = pts.Tail.Head
-                                if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
-                                    let t = (scanY - y0) / (y1 - y0)
-                                    xs.Add(x0 + t * (x1 - x0))
-                                pts <- pts.Tail
-                        sortXs xs
-                        let mutable j = 0
-                        while j + 1 < xs.Count do
-                            addSpanCoverage coverage fb.W xs.[j] xs.[j + 1]
-                            j <- j + 2
-                    for x = 0 to fb.W - 1 do
-                        if coverage.[x] > 0.0 then
-                            let c = samplePaintAt paint x row
-                            let a = min 1.0 (coverage.[x] / float n)
-                            let alpha =
-                                if glyph then TextCoverage.alpha (TextCoverage.row c * 256) c.A (byte (255.0 * a))
-                                else byte (float c.A * a)
-                            putPixel fb x row { c with A = alpha }
-            | NonZero ->
-                let crossings = ResizeArray<float * int>()
-                for row = minY to maxY do
-                    Array.fill coverage 0 fb.W 0.0
-                    for s = 0 to n - 1 do
-                        crossings.Clear()
-                        let scanY = float row + (float s + 0.5) / float n
-                        for contour in contours do
-                            let mutable pts = contour
-                            while not pts.IsEmpty && not pts.Tail.IsEmpty do
-                                let (x0, y0) = pts.Head
-                                let (x1, y1) = pts.Tail.Head
-                                if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
-                                    let t = (scanY - y0) / (y1 - y0)
-                                    let xHit = x0 + t * (x1 - x0)
-                                    let dir = if y0 < y1 then 1 else -1
-                                    crossings.Add(xHit, dir)
-                                pts <- pts.Tail
-                        sortCrossings crossings
-                        let mutable winding = 0
-                        let mutable j = 0
-                        while j < crossings.Count do
-                            let (xHit, dir) = crossings.[j]
-                            let prevWinding = winding
-                            winding <- winding + dir
-                            if prevWinding = 0 && winding <> 0 then
-                                let spanStart = xHit
-                                j <- j + 1
-                                while j < crossings.Count && winding <> 0 do
-                                    let (xh2, d2) = crossings.[j]
-                                    winding <- winding + d2
-                                    if winding = 0 then
-                                        addSpanCoverage coverage fb.W spanStart xh2
-                                    j <- j + 1
-                            else
-                                j <- j + 1
-                    for x = 0 to fb.W - 1 do
-                        if coverage.[x] > 0.0 then
-                            let c = samplePaintAt paint x row
-                            let a = min 1.0 (coverage.[x] / float n)
-                            let alpha =
-                                if glyph then TextCoverage.alpha (TextCoverage.row c * 256) c.A (byte (255.0 * a))
-                                else byte (float c.A * a)
-                            putPixel fb x row { c with A = alpha }
-
-    let scanlineFillPaintAA fb contours paint samples fillRule =
-        scanlinePaintAA false fb contours paint samples fillRule
-
-    let internal fillGlyphAA fb contours paint samples =
-        scanlinePaintAA true fb contours paint samples NonZero
-
-    let private buildMaskAA left top (w: int) (h: int) (contours: (float * float) list list) (samples: int) (fillRule: FillRule) : byte[] =
-        let mask = Array.zeroCreate (w * h)
-        let mutable minY = top + h
-        let mutable maxY = 0
-        for contour in contours do
-            for (_, y) in contour do
-                let iy = int y
-                if iy < minY then minY <- iy
-                if iy > maxY then maxY <- iy
-        minY <- max top minY
-        maxY <- min (top + h - 1) maxY
-        let n = max 1 samples
+    // Fills and masks share geometric coverage, not quantized bytes: a paint
+    // scales its alpha before truncation. Emit a run of identical rows at once.
+    let private coverageRuns left minY w maxY (contours: (float * float) list list) (n: int) fillRule
+                             (emit: int -> int -> float[] -> unit) =
         let coverage = Array.zeroCreate<float> w
         let edges = ResizeArray<struct (float * float * float * float)>()
         let hits = ResizeArray<struct (float * int)>()
@@ -1264,13 +1056,26 @@ module Raster =
                     if winding = 0 then spanStart <- xHit
                     winding <- if fillRule = EvenOdd then 1 - winding else winding + dir
                     if winding = 0 then addSpanCoverageAt left coverage w spanStart xHit
+            emit row nextRow coverage
+            row <- nextRow
+
+    let private buildMaskAA left top (w: int) (h: int) (contours: (float * float) list list) (samples: int) (fillRule: FillRule) : byte[] =
+        let mask = Array.zeroCreate (w * h)
+        let mutable minY = top + h
+        let mutable maxY = 0
+        for contour in contours do
+            for (_, y) in contour do
+                let iy = int y
+                if iy < minY then minY <- iy
+                if iy > maxY then maxY <- iy
+        let n = max 1 samples
+        coverageRuns left (max top minY) w (min (top + h - 1) maxY) contours n fillRule (fun row nextRow coverage ->
             let offset = (row - top) * w
             for x = 0 to w - 1 do
                 if coverage.[x] > 0.0 then
                     mask.[offset + x] <- byte (min 255.0 (255.0 * min 1.0 (coverage.[x] / float n)))
             for y = row + 1 to nextRow - 1 do
-                Array.blit mask offset mask ((y - top) * w) w
-            row <- nextRow
+                Array.blit mask offset mask ((y - top) * w) w)
         mask
 
     let buildClipMaskAA w h contours samples fillRule =
@@ -1289,6 +1094,36 @@ module Raster =
         let right = int (ceil (min (float fb.W) maxX))
         let bottom = int (ceil (min (float fb.H) maxY))
         struct (left, top, right - left, bottom - top)
+
+    let private scanlinePaintAA glyph (fb: Framebuffer) contours paint samples fillRule =
+        match paint with
+        | NoPaint -> ()
+        | _ ->
+            let struct (left, top, w, h) = maskBounds fb contours
+            if w > 0 && h > 0 then
+                let n = max 1 samples
+                coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage ->
+                    for y = row to nextRow - 1 do
+                        for x = 0 to w - 1 do
+                            if coverage.[x] > 0.0 then
+                                let c =
+                                    match paint with
+                                    | Solid c -> c
+                                    | _ -> samplePaintAt paint (left + x) y
+                                let a = min 1.0 (coverage.[x] / float n)
+                                let alpha =
+                                    if glyph then TextCoverage.alpha (TextCoverage.row c * 256) c.A (byte (255.0 * a))
+                                    else byte (float c.A * a)
+                                putPixel fb (left + x) y { c with A = alpha })
+
+    let scanlineFillAA fb contours c samples fillRule =
+        scanlinePaintAA false fb contours (Solid c) samples fillRule
+
+    let scanlineFillPaintAA fb contours paint samples fillRule =
+        scanlinePaintAA false fb contours paint samples fillRule
+
+    let internal fillGlyphAA fb contours paint samples =
+        scanlinePaintAA true fb contours paint samples NonZero
 
     // ── Glyph bitmap cache ──
 
