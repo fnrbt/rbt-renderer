@@ -128,8 +128,8 @@ module ComponentCompositor =
                         | _ -> sa+da*(1.0-sa)
                     put dst (i+4) outAlpha
 
-    let private convert (source: float32[]) count (f: float -> float -> float -> float -> struct(float*float*float*float)) =
-        let result = Array.zeroCreate<float32> source.Length
+    // result may be source: each pixel is read completely before it is written.
+    let private convert (source: float32[]) (result: float32[]) count (f: float -> float -> float -> float -> struct(float*float*float*float)) =
         for p = 0 to source.Length/5-1 do
             let i = p*5
             let a = get source (i+4)
@@ -140,7 +140,8 @@ module ComponentCompositor =
                 let k = if count > 3 then straight source (i+3) a else 0.0
                 let struct(x,y,z,k) = f x y z k
                 put result i (x*a); put result (i+1) (y*a); put result (i+2) (z*a); put result (i+3) (k*a); put result (i+4) a
-        result
+            else
+                for c = 0 to 4 do result.[i+c] <- 0.0f
 
     let private fromPixels (pixels: uint32[]) =
         let a = Array.zeroCreate<float32> (pixels.Length*5)
@@ -157,6 +158,8 @@ module ComponentCompositor =
         let n = width*height
         if surface.Length <> n*5 then invalidArg "surface" "Incorrect surface size"
         let mutable firstCommand = true
+        // An all-zero source surface released by a finished group in this call.
+        let mutable spareSource : float32[] option = None
         let rasterOne wrap cmd =
             let result = raster [wrap cmd]
             if result.X < 0 || result.Y < 0 || result.Width < 0 || result.Height < 0 ||
@@ -169,6 +172,13 @@ module ComponentCompositor =
         let mutable componentY = 0
         let mutable componentWidth = 0
         let mutable componentHeight = 0
+        // Empty bounds: the first unpacked pixel sets them, and every loop over
+        // them is skipped if there is none.
+        let resetComponent () =
+            componentX <- width
+            componentY <- height
+            componentWidth <- -width
+            componentHeight <- -height
         let clearComponent (source: float32[]) =
             for y = componentY to componentY+componentHeight-1 do
                 Array.fill source ((y*width+componentX)*5) (componentWidth*5) 0.0f
@@ -283,37 +293,56 @@ module ComponentCompositor =
             | SaveRestore children -> for child in children do run dest count complement wrap child alphaOut
             | _ ->
                 let source = Array.zeroCreate<float32> (n*5)
-                paint source count complement wrap command
+                paint source count complement wrap command |> ignore
                 track alphaOut source
                 composite dest source count complement Normal
-        and paint (source: float32[]) count complement wrap command =
+        // True if everything written to source was unpacked straight from
+        // raster, leaving its bounds in component*. Recursion returns false.
+        and paint (source: float32[]) count complement wrap command : bool =
             match command with
             | Components4 (first, fourth) ->
                 let a, k = rasterOne wrap first, rasterOne wrap fourth
-                componentX <- width
-                componentY <- height
-                componentWidth <- -width
-                componentHeight <- -height
+                resetComponent ()
                 unpack source a false
                 unpack source k true
-            | WithShape (_, children) -> for child in children do run source count complement wrap child None
+                true
+            | WithShape (_, children) ->
+                for child in children do run source count complement wrap child None
+                false
             | Blend (mode, children) ->
                 for child in children do
                     let temp = Array.zeroCreate<float32> (n*5)
-                    paint temp count complement wrap child
+                    paint temp count complement wrap child |> ignore
                     composite source temp count complement mode
-            | ColorManagedGroup4 _ | ColorManagedGroup _ | TransparencyGroup _ | Group _ | Clip _ | AntiAlias _ | SaveRestore _ | Mask _ -> run source count complement wrap command None
+                false
+            | ColorManagedGroup4 _ | ColorManagedGroup _ | TransparencyGroup _ | Group _ | Clip _ | AntiAlias _ | SaveRestore _ | Mask _ ->
+                run source count complement wrap command None
+                false
             | _ ->
                 let px = rasterOne wrap command
+                resetComponent ()
                 unpack source px false
+                true
         and group (dest: float32[]) parentCount parentComplement wrap groupCount groupComplement toGroup toParent isolated knockout opacity mode mask children alphaOut =
             if opacity > 0.0 && not children.IsEmpty then
+                // Children paint into current or scratch. dest is written only by
+                // the final composite, after the last read of backdrop.
                 let backdrop =
                     if isolated then Array.empty<float32>
-                    else match toGroup with Some f -> convert dest parentCount f | None -> Array.copy dest
+                    else
+                        match toGroup with
+                        | Some f ->
+                            let converted = Array.zeroCreate<float32> dest.Length
+                            convert dest converted parentCount f
+                            converted
+                        | None -> dest
                 let current = if isolated then Array.zeroCreate<float32> (n*5) else Array.copy backdrop
                 let accumulated = Array.zeroCreate<float32> n
-                let src = Array.zeroCreate<float32> (n*5)
+                // Take the spare so a nested group cannot share this buffer.
+                let src =
+                    match spareSource with
+                    | Some value -> spareSource <- None; value
+                    | None -> Array.zeroCreate<float32> (n*5)
                 let mutable candidateScratch : float32[] option = None
                 let scratch () =
                     match candidateScratch with
@@ -355,9 +384,6 @@ module ComponentCompositor =
                             | other -> Normal, other
                         let objMode, obj = stripBlend command
                         let nested = needsBackdrop obj
-                        let bounded =
-                            not knockout && not nested && objMode = Normal &&
-                            (match obj with Components4 _ -> true | _ -> false)
                         // A nested object returns only contribution alpha in src.
                         // Restrict the parent bookkeeping as well as the nested
                         // surface itself, otherwise each small group still scans
@@ -370,21 +396,11 @@ module ComponentCompositor =
                                     invalidArg "bounds" "Incorrect bounds rectangle"
                                 Some b
                             else None
-                        if nested then
-                            match nestedBounds with
-                            | Some b ->
-                                for y = b.Y to b.Y+b.Height-1 do
-                                    for x = b.X to b.X+b.Width-1 do
-                                        src.[(y*width+x)*5+4] <- 0.0f
-                            | None -> for p = 0 to n-1 do src.[p*5+4] <- 0.0f
-                        else
-                            match obj with
-                            | Components4 _ -> ()
-                            | WithShape _ | Blend _ | ColorManagedGroup4 _ | ColorManagedGroup _
-                            | TransparencyGroup _ | Group _ | Clip _ | AntiAlias _ | SaveRestore _ | Mask _ ->
-                                Array.fill src 0 src.Length 0.0f
-                            | _ -> ()
-                            paint src groupCount groupComplement wrap obj
+                        // src is all zero here: every object clears what it wrote.
+                        let unpacked =
+                            if nested then false
+                            else paint src groupCount groupComplement wrap obj
+                        let bounded = unpacked && not knockout && objMode = Normal
                         let shape = if knockout then Some (fullPixels (rasterOne wrap (Cmd.shapeOf command))) else None
                         // Nested groups return their actual contribution alpha
                         // while rendering against the candidate backdrop.
@@ -464,6 +480,7 @@ module ComponentCompositor =
                                     Array.fill src ((y*width+b.X)*5) (b.Width*5) 0.0f
                             | None -> Array.fill src 0 src.Length 0.0f
                 for child in children do objects wrap child
+                spareSource <- Some src
                 let contribution = current
                 for p = 0 to n-1 do
                     let i, a = p*5, float accumulated.[p]
@@ -471,7 +488,7 @@ module ComponentCompositor =
                         for c = 0 to groupCount-1 do
                             put contribution (i+c) (get current (i+c) - get backdrop (i+c)*(1.0-a))
                     put contribution (i+4) a
-                let contribution = match toParent with Some f -> convert contribution groupCount f | None -> contribution
+                match toParent with Some f -> convert contribution contribution groupCount f | None -> ()
                 let maskPixels =
                     mask |> Option.map (fun cs ->
                         let surface = Array.zeroCreate<float32> (n*5)
@@ -502,7 +519,8 @@ module ComponentCompositor =
     let renderComponents width height raster bounds complement commands =
         let pixels = Array.zeroCreate<uint32> (width*height)
         let command = TransparencyGroup (true, false, 1.0, Normal, None, commands)
-        let surface = renderCore width height (fromPixels pixels) raster bounds 4 complement command None true
+        let transparent = Array.zeroCreate<float32> (pixels.Length*5)
+        let surface = renderCore width height transparent raster bounds 4 complement command None true
         let fourth = Array.zeroCreate<uint32> pixels.Length
         for p = 0 to pixels.Length-1 do
             let i = p*5
