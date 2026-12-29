@@ -16,14 +16,14 @@ module Raster =
     [<RcAttrs.PerProc>]
     let mutable private fbPool : uint32[] list = []
 
-    let private getTempFb (w: int) (h: int) : Framebuffer =
+    let private rentFb clear (w: int) (h: int) : Framebuffer =
         let size = w * h
         let px =
             match fbPool with
             | arr :: rest ->
                 fbPool <- rest
                 if arr.Length = size then
-                    Array.fill arr 0 size 0u
+                    if clear then Array.fill arr 0 size 0u
                     arr
                 else Array.zeroCreate size
             | [] -> Array.zeroCreate size
@@ -36,14 +36,14 @@ module Raster =
     // pool lets frames render concurrently (parallel encode) without racing on push/pop.
     let private fbPool = new System.Threading.ThreadLocal<Stack<uint32[]>>(fun () -> Stack<uint32[]>())
 
-    let private getTempFb (w: int) (h: int) : Framebuffer =
+    let private rentFb clear (w: int) (h: int) : Framebuffer =
         let pool = fbPool.Value
         let size = w * h
         let px =
             if pool.Count > 0 then
                 let arr = pool.Pop()
                 if arr.Length >= size then
-                    System.Array.Clear(arr, 0, size)
+                    if clear then System.Array.Clear(arr, 0, size)
                     arr
                 else
                     Array.zeroCreate size
@@ -56,6 +56,24 @@ module Raster =
         | Some arr -> fbPool.Value.Push(arr)
         | None -> ()
 #endif
+
+    let private getTempFb w h = rentFb true w h
+
+    // Clips start from the backdrop, not a transparent layer. Populate every
+    // pixel before dispatch, including pixels outside a nonrectangular mask:
+    // filters may sample them.
+    let private copyRegion (src: Framebuffer) x y w h =
+        let dst = rentFb false w h
+        if w = src.W then Framebuffer.blit src (y * w) dst 0 (w * h)
+        else
+            for row = 0 to h - 1 do
+                Framebuffer.blit src ((y + row) * src.W + x) dst (row * w) w
+        dst
+
+    let private restoreRegion (dst: Framebuffer) x y (src: Framebuffer) =
+        for row = 0 to src.H - 1 do
+            Framebuffer.blit src (row * src.W) dst ((y + row) * dst.W + x) src.W
+        releaseTempFb src
 
     /// Blend two packed BGRA premultiplied pixels (delegates to Pixel.blend)
     let inline blendPx (src: uint32) (dst: uint32) : uint32 = Pixel.blend src dst
@@ -1437,6 +1455,20 @@ module Raster =
 
     let buildClipMaskAA w h contours samples fillRule =
         buildMaskAA 0 0 w h contours samples fillRule
+
+    let private maskBounds (fb: Framebuffer) (contours: (float * float) list list) =
+        let mutable minX, minY = float fb.W, float fb.H
+        let mutable maxX, maxY = 0., 0.
+        for contour in contours do
+            for px, py in contour do
+                minX <- min minX px
+                minY <- min minY py
+                maxX <- max maxX px
+                maxY <- max maxY py
+        let left, top = int (max 0. minX), int (max 0. minY)
+        let right = int (ceil (min (float fb.W) maxX))
+        let bottom = int (ceil (min (float fb.H) maxY))
+        struct (left, top, right - left, bottom - top)
 
     // ── Glyph bitmap cache ──
 
@@ -2861,17 +2893,7 @@ module Raster =
                 let point (p: Vec2) =
                     struct (float p.X * scale + x + m.DX, float p.Y * scale + y + m.DY)
                 let contours = flattenPathWith point scale outline |> darkenGlyph run.FontSize
-                let mutable left, top = fb.W, fb.H
-                let mutable right, bottom = 0, 0
-                for contour in contours do
-                    for px, py in contour do
-                        left <- min left (int (floor px))
-                        top <- min top (int (floor py))
-                        right <- max right (int (ceil px))
-                        bottom <- max bottom (int (ceil py))
-                left <- max 0 left
-                top <- max 0 top
-                let w, h = min fb.W right - left, min fb.H bottom - top
+                let struct (left, top, w, h) = maskBounds fb contours
                 if w > 512 || h > 512 then fillGlyphAA fb contours paint samples
                 elif w > 0 && h > 0 then
                     let alpha = buildMaskAA left top w h contours samples NonZero
@@ -3404,24 +3426,14 @@ module Raster =
                 let cw' = max 0 (min fb.W (cx + cw) - cx')
                 let ch' = max 0 (min fb.H (cy + ch) - cy')
                 if cw' > 0 && ch' > 0 then
-                    let tmp = getTempFb cw' ch'
-                    for y = 0 to ch' - 1 do
-                        Framebuffer.blit fb ((cy' + y) * fb.W + cx') tmp (y * cw') cw'
+                    let tmp = copyRegion fb cx' cy' cw' ch'
                     let m' = { m with DX = m.DX - float cx'; DY = m.DY - float cy' }
                     cmds |> List.iter (dispatchWithTransform tmp m')
-                    let tpx = tmp.Pixels
-                    let fpx = fb.Pixels
-                    for dy = 0 to ch' - 1 do
-                        let frow = (cy' + dy) * fb.W + cx'
-                        let trow = dy * cw'
-                        for dx = 0 to cw' - 1 do
-                            fpx.[frow + dx] <- tpx.[trow + dx]
-                    releaseTempFb tmp
+                    restoreRegion fb cx' cy' tmp
             | None ->
                 let contours = flattenPath clipSegs'
                 let mask = buildClipMask fb.W fb.H contours fillRule
-                let tmp = getTempFb fb.W fb.H
-                Framebuffer.blit fb 0 tmp 0 fb.Px.Length
+                let tmp = copyRegion fb 0 0 fb.W fb.H
                 cmds |> List.iter (dispatchWithTransform tmp m)
                 let tpx = tmp.Pixels
                 let fpx = fb.Pixels
@@ -3592,35 +3604,30 @@ module Raster =
                     let cw' = max 0 (min fb.W (cx + cw) - cx')
                     let ch' = max 0 (min fb.H (cy + ch) - cy')
                     if cw' > 0 && ch' > 0 then
-                        let tmp = getTempFb cw' ch'
-                        for y = 0 to ch' - 1 do
-                            Framebuffer.blit fb ((cy' + y) * fb.W + cx') tmp (y * cw') cw'
+                        let tmp = copyRegion fb cx' cy' cw' ch'
                         let m' = { m with DX = m.DX - float cx'; DY = m.DY - float cy' }
                         cmds |> List.iter (dispatchWithTransformAA tmp m' aaSamples)
-                        let tpx = tmp.Pixels
-                        let fpx = fb.Pixels
-                        for dy = 0 to ch' - 1 do
-                            let frow = (cy' + dy) * fb.W + cx'
-                            let trow = dy * cw'
-                            for dx = 0 to cw' - 1 do
-                                fpx.[frow + dx] <- tpx.[trow + dx]
-                        releaseTempFb tmp
+                        restoreRegion fb cx' cy' tmp
                 | None ->
                     let contours = flattenPath clipSegs'
-                    let mask = buildClipMaskAA fb.W fb.H contours aaSamples fillRule
-                    let tmp = getTempFb fb.W fb.H
-                    Framebuffer.blit fb 0 tmp 0 fb.Px.Length
+                    let struct (left, top, w, h) = maskBounds fb contours
+                    let tmp = copyRegion fb 0 0 fb.W fb.H
                     cmds |> List.iter (dispatchWithTransformAA tmp m aaSamples)
-                    let tpx = tmp.Pixels
-                    let fpx = fb.Pixels
-                    for i = 0 to fb.Px.Length - 1 do
-                        if mask.[i] = 255uy then fpx.[i] <- tpx.[i]
-                        elif mask.[i] > 0uy then
-                            let coverage = int mask.[i]
-                            let source = Pixel.toColor tpx.[i]
-                            let original = Pixel.toColor fpx.[i]
-                            let lerp (s: byte) (d: byte) = byte ((int s * coverage + int d * (255 - coverage) + 127) / 255)
-                            fpx.[i] <- Pixel.fromColor { R = lerp source.R original.R; G = lerp source.G original.G; B = lerp source.B original.B; A = lerp source.A original.A }
+                    if w > 0 && h > 0 then
+                        let mask = buildMaskAA left top w h contours aaSamples fillRule
+                        let tpx = tmp.Pixels
+                        let fpx = fb.Pixels
+                        for y = 0 to h - 1 do
+                            let row = (top + y) * fb.W + left
+                            for x = 0 to w - 1 do
+                                let i = row + x
+                                let coverage = int mask.[y * w + x]
+                                if coverage = 255 then fpx.[i] <- tpx.[i]
+                                elif coverage > 0 then
+                                    let source = Pixel.toColor tpx.[i]
+                                    let original = Pixel.toColor fpx.[i]
+                                    let lerp (s: byte) (d: byte) = byte ((int s * coverage + int d * (255 - coverage) + 127) / 255)
+                                    fpx.[i] <- Pixel.fromColor { R = lerp source.R original.R; G = lerp source.G original.G; B = lerp source.B original.B; A = lerp source.A original.A }
                     releaseTempFb tmp
             | Group (xform, opacity, cmds) ->
                 let combined = Matrix3x2.multiply xform m

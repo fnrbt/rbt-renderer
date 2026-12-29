@@ -37,3 +37,14 @@ let run () =
         let mask = clip simple
         if mask.[0] <> 0uy || mask.[8 * 16 + 8] <> 255uy then
             failwith "Clip must exclude the exterior and cover the interior"
+
+        // Clipping a white layer over black must reproduce the full-size
+        // coverage mask, including fractional edges at the viewport boundary.
+        for x,y in [3.25, 4.5; -2.75, 1.; 14., 13.75; 21., 4.] do
+            let path = [ MoveTo(vec2 x y); LineTo(vec2 (x+8.) (y+1.)); LineTo(vec2 (x+2.) (y+6.)); Close ]
+            let expected = clip (Raster.flattenPath path)
+            let fb = Framebuffer.create 16 16 Color.black
+            Raster.dispatchWithTransformAA fb Matrix3x2.identity 4 (Clip(path, rule, [Clear Color.white]))
+            for i = 0 to expected.Length - 1 do
+                if Pixel.r fb.Pixels.[i] <> expected.[i] then
+                    failwithf "Clip at %g,%g rule=%A pixel=%d" x y rule i
