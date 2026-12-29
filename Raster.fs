@@ -347,6 +347,18 @@ module Raster =
         elif value > maxIndex then maxIndex
         else value
 
+    let inline private mixBilinear (c00: uint32) (c10: uint32) (c01: uint32) (c11: uint32) (fx: float) (fy: float) : uint32 =
+        let inline lerp (a: byte) (b: byte) t = float a + (float b - float a) * t
+        // Truncate each horizontal interpolation before mixing the rows.
+        let inline channel a b c d =
+            let v = lerp (byte (lerp a b fx)) (byte (lerp c d fx)) fy
+            byte (max 0.0 (min 255.0 v))
+        Pixel.pack
+            (channel (Pixel.b c00) (Pixel.b c10) (Pixel.b c01) (Pixel.b c11))
+            (channel (Pixel.g c00) (Pixel.g c10) (Pixel.g c01) (Pixel.g c11))
+            (channel (Pixel.r c00) (Pixel.r c10) (Pixel.r c01) (Pixel.r c11))
+            (channel (Pixel.a c00) (Pixel.a c10) (Pixel.a c01) (Pixel.a c11))
+
     let sampleBilinear (src: Framebuffer) (u: float) (v: float) : uint32 =
         let x0 = int (floor u)
         let y0 = int (floor v)
@@ -365,16 +377,7 @@ module Raster =
             let c10 = spx.[top + right]
             let c01 = spx.[bottom + left]
             let c11 = spx.[bottom + right]
-            let inline lerp (a: byte) (b: byte) t = float a + (float b - float a) * t
-            // Truncate each horizontal interpolation before mixing the rows.
-            let inline channel a b c d =
-                let v = lerp (byte (lerp a b fx)) (byte (lerp c d fx)) fy
-                byte (max 0.0 (min 255.0 v))
-            Pixel.pack
-                (channel (Pixel.b c00) (Pixel.b c10) (Pixel.b c01) (Pixel.b c11))
-                (channel (Pixel.g c00) (Pixel.g c10) (Pixel.g c01) (Pixel.g c11))
-                (channel (Pixel.r c00) (Pixel.r c10) (Pixel.r c01) (Pixel.r c11))
-                (channel (Pixel.a c00) (Pixel.a c10) (Pixel.a c01) (Pixel.a c11))
+            mixBilinear c00 c10 c01 c11 fx fy
 
     let samplePaintAt (paint: Paint) (x: int) (y: int) =
         match paint with
@@ -581,26 +584,51 @@ module Raster =
                                 for pxX = x0 to x1 - 1 do
                                     px.[row + pxX] <- blendPx premul px.[row + pxX]
 #endif
+                    elif dy = 0.0 then
+                        // Horizontal: every scanline samples the same colors, so only
+                        // the first is sampled. If it is fully opaque, the rest are
+                        // copies of it. Otherwise its source colors are kept, and
+                        // blended against each remaining row's own destination.
+                        let width = x1 - x0
+                        let first = y0 * fb.W + x0
+                        let mutable colors : uint32[] = [||]
+                        let mutable tRaw = ((float x0 - p0x) * dx + (float y0 - p0y) * dy) * invLen2
+                        for i = 0 to width - 1 do
+                            let premul = sampleGradientStopsSortedPremul sorted (applySpread spread tRaw)
+                            let a = Pixel.a premul
+                            if a <> 255uy && colors.Length = 0 && y1 - y0 > 1 then
+                                // Everything to the left was opaque, so the
+                                // framebuffer already holds those source colors.
+                                colors <- Array.zeroCreate<uint32> width
+                                for k = 0 to i - 1 do
+                                    colors.[k] <- px.[first + k]
+                            if colors.Length > 0 then colors.[i] <- premul
+                            if a = 255uy then
+                                px.[first + i] <- premul
+                            elif a > 0uy then
+                                px.[first + i] <- blendPx premul px.[first + i]
+                            tRaw <- tRaw + stepX
+                        for py = y0 + 1 to y1 - 1 do
+                            let row = py * fb.W + x0
+                            if colors.Length = 0 then
+                                Framebuffer.blit fb first fb row width
+                            else
+                                for i = 0 to width - 1 do
+                                    // blendPx overwrites for opaque sources and keeps
+                                    // the destination for zero alpha.
+                                    px.[row + i] <- blendPx colors.[i] px.[row + i]
                     else
-                        // Horizontal: every scanline samples the same colors. If the
-                        // first is fully opaque, the rest are copies of it.
-                        let mutable copyFirstRow = (dy = 0.0)
                         for py = y0 to y1 - 1 do
                             let row = py * fb.W
-                            if copyFirstRow && py > y0 then
-                                Framebuffer.blit fb (y0 * fb.W + x0) fb (row + x0) (x1 - x0)
-                            else
-                                let mutable tRaw = ((float x0 - p0x) * dx + (float py - p0y) * dy) * invLen2
-                                for pxX = x0 to x1 - 1 do
-                                    let premul = sampleGradientStopsSortedPremul sorted (applySpread spread tRaw)
-                                    let a = Pixel.a premul
-                                    if a = 255uy then
-                                        px.[row + pxX] <- premul
-                                    else
-                                        copyFirstRow <- false
-                                        if a > 0uy then
-                                            px.[row + pxX] <- blendPx premul px.[row + pxX]
-                                    tRaw <- tRaw + stepX
+                            let mutable tRaw = ((float x0 - p0x) * dx + (float py - p0y) * dy) * invLen2
+                            for pxX = x0 to x1 - 1 do
+                                let premul = sampleGradientStopsSortedPremul sorted (applySpread spread tRaw)
+                                let a = Pixel.a premul
+                                if a = 255uy then
+                                    px.[row + pxX] <- premul
+                                elif a > 0uy then
+                                    px.[row + pxX] <- blendPx premul px.[row + pxX]
+                                tRaw <- tRaw + stepX
             | RadialGradient (center, radius, stops, spread) ->
                 let sorted = stops |> List.sortBy (fun s -> s.Offset) |> List.toArray
                 let r = float radius
@@ -881,7 +909,13 @@ module Raster =
                 acc.Add(x, y)
         acc
 
-    let inline private flattenPathWith (point: Vec2 -> struct (float * float)) radiusScale (segs: PathSeg list) : (float * float) list list =
+    let inline private keepArc (_: float) (_: float) (rot: float) (sweep: bool) = struct (rot, sweep)
+
+    /// Transform points as they are consumed. orientArc receives the unscaled
+    /// radii, rotation and sweep, and returns the transformed rotation and sweep.
+    let inline private flattenPathWith (point: Vec2 -> struct (float * float)) radiusScale
+                                       (orientArc: float -> float -> float -> bool -> struct (float * bool))
+                                       (segs: PathSeg list) : (float * float) list list =
         let contours = ResizeArray<(float * float) list>()
         let cur = ResizeArray<float * float>()
         let mutable cx, cy = 0.0, 0.0
@@ -915,7 +949,8 @@ module Raster =
                 cx <- nx; cy <- ny
             | ArcTo (rx, ry, rot, la, sw, pt) ->
                 let struct (nx, ny) = point pt
-                let pts = flattenArc cx cy (float rx * radiusScale) (float ry * radiusScale) rot la sw nx ny 0.5
+                let struct (rot', sw') = orientArc (float rx) (float ry) rot sw
+                let pts = flattenArc cx cy (float rx * radiusScale) (float ry * radiusScale) rot' la sw' nx ny 0.5
                 for p in pts do cur.Add(p)
                 cx <- nx; cy <- ny
             | Close ->
@@ -925,7 +960,7 @@ module Raster =
         finishContour ()
         Seq.toList contours
 
-    let flattenPath segs = flattenPathWith (fun p -> struct (float p.X, float p.Y)) 1.0 segs
+    let flattenPath segs = flattenPathWith (fun p -> struct (float p.X, float p.Y)) 1.0 keepArc segs
 
     /// Stroke contours retain whether they ended with Close. An open contour
     /// returning to its start still has two endpoint caps, not a closing join.
@@ -1099,16 +1134,19 @@ module Raster =
     let private coverageRuns left minY w maxY (contours: (float * float) list list) (n: int) fillRule
                              (emit: int -> int -> float[] -> unit) =
         let coverage = Array.zeroCreate<float> w
-        let edges = ResizeArray<struct (float * float * float * float)>()
         let hits = ResizeArray<struct (float * int)>()
-        let mutable row = minY
-        while row <= maxY do
-            Array.fill coverage 0 w 0.0
-            edges.Clear()
-            // Between vertices, vertical edges give identical intersections at
-            // every sample. Stop before the row containing the next endpoint;
-            // any partial or sloping edge in this row prevents reuse.
-            let mutable nextRow = maxY + 1
+        let mutable capacity = 0
+        if minY <= maxY then
+            for contour in contours do
+                capacity <- capacity + max 0 (contour.Length - 1)
+        // Each edge is x0, y0, x1, y1. Culled edges leave the tail unused.
+        let edges = Array.zeroCreate<float> (capacity * 4)
+        let mutable edgeCount = 0
+        // Chain edges by the first row they touch, last edge first. Callers
+        // keep minY nonnegative, so int is floor for every later start.
+        let starts = Array.create (max 0 (maxY - minY + 1)) (-1)
+        let next = Array.zeroCreate<int> capacity
+        if minY <= maxY then
             for contour in contours do
                 let mutable pts = contour
                 while not pts.IsEmpty && not pts.Tail.IsEmpty do
@@ -1116,19 +1154,66 @@ module Raster =
                     pts <- pts.Tail
                     let x1, y1 = pts.Head
                     let lo, hi = min y0 y1, max y0 y1
-                    if hi > float row && y0 <> y1 then
-                        if lo >= float row + 1.0 then
-                            if lo < float nextRow then nextRow <- int lo
-                        else
-                            edges.Add(struct (x0, y0, x1, y1))
-                            if x0 <> x1 || lo > float row then nextRow <- row + 1
-                            elif hi < float nextRow then nextRow <- max (row + 1) (int hi)
+                    if hi > float minY && lo < float maxY + 1.0 && y0 <> y1 then
+                        let start = if lo > float minY then int lo - minY else 0
+                        next.[edgeCount] <- starts.[start]
+                        starts.[start] <- edgeCount
+                        let e = edgeCount * 4
+                        edges.[e] <- x0
+                        edges.[e + 1] <- y0
+                        edges.[e + 2] <- x1
+                        edges.[e + 3] <- y1
+                        edgeCount <- edgeCount + 1
+        // Active edges stay in contour order: hits are sorted unstably, so the
+        // order of tied intersections depends on it.
+        let active = Array.zeroCreate<int> edgeCount
+        let mutable activeCount = 0
+        let mutable row = minY
+        while row <= maxY do
+            Array.fill coverage 0 w 0.0
+            let mutable kept = 0
+            for i = 0 to activeCount - 1 do
+                let e = active.[i] * 4
+                if max edges.[e + 1] edges.[e + 3] > float row then
+                    active.[kept] <- active.[i]
+                    kept <- kept + 1
+            activeCount <- kept
+            let mutable edge = starts.[row - minY]
+            while edge >= 0 do
+                activeCount <- activeCount + 1
+                edge <- next.[edge]
+            // Merge the descending chain into the ascending list from the back.
+            edge <- starts.[row - minY]
+            let mutable slot = activeCount - 1
+            while edge >= 0 do
+                if kept > 0 && active.[kept - 1] > edge then
+                    kept <- kept - 1
+                    active.[slot] <- active.[kept]
+                else
+                    active.[slot] <- edge
+                    edge <- next.[edge]
+                slot <- slot - 1
+            // Between vertices, vertical edges give identical intersections at
+            // every sample. Stop before the row containing the next endpoint;
+            // any partial or sloping edge in this row prevents reuse.
+            let mutable limit = maxY + 1
+            for i = 0 to activeCount - 1 do
+                let e = active.[i] * 4
+                let y0, y1 = edges.[e + 1], edges.[e + 3]
+                let lo, hi = min y0 y1, max y0 y1
+                if edges.[e] <> edges.[e + 2] || lo > float row then limit <- row + 1
+                elif hi < float limit then limit <- max (row + 1) (int hi)
+            let mutable nextRow = row + 1
+            while nextRow < limit && starts.[nextRow - minY] < 0 do
+                nextRow <- nextRow + 1
             for s = 0 to n - 1 do
                 hits.Clear()
                 let scanY = float row + (float s + 0.5) / float n
-                for i = 0 to edges.Count - 1 do
-                    let struct (x0, y0, x1, y1) = edges.[i]
+                for i = 0 to activeCount - 1 do
+                    let e = active.[i] * 4
+                    let y0, y1 = edges.[e + 1], edges.[e + 3]
                     if (y0 <= scanY) <> (y1 <= scanY) then
+                        let x0, x1 = edges.[e], edges.[e + 2]
                         let t = (scanY - y0) / (y1 - y0)
                         hits.Add(struct (x0 + t * (x1 - x0), if y0 < y1 then 1 else -1))
                 sortMaskHits hits
@@ -1142,8 +1227,11 @@ module Raster =
             emit row nextRow coverage
             row <- nextRow
 
-    let private buildMaskAA left top (w: int) (h: int) (contours: (float * float) list list) (samples: int) (fillRule: FillRule) : byte[] =
-        let mask = Array.zeroCreate (w * h)
+    // Quantize the first row of each run into mask at (row - top) * stride.
+    // A zero stride reuses one row, so uncovered bytes must be cleared. A stride
+    // of w fills a complete mask, which must arrive zeroed.
+    let private maskRuns left top (w: int) (h: int) (contours: (float * float) list list) (samples: int) (fillRule: FillRule)
+                         (mask: byte[]) (stride: int) (emit: int -> int -> unit) =
         let mutable minY = top + h
         let mutable maxY = 0
         for contour in contours do
@@ -1153,12 +1241,18 @@ module Raster =
                 if iy > maxY then maxY <- iy
         let n = max 1 samples
         coverageRuns left (max top minY) w (min (top + h - 1) maxY) contours n fillRule (fun row nextRow coverage ->
-            let offset = (row - top) * w
+            let start = (row - top) * stride
             for x = 0 to w - 1 do
                 if coverage.[x] > 0.0 then
-                    mask.[offset + x] <- byte (min 255.0 (255.0 * min 1.0 (coverage.[x] / float n)))
+                    mask.[start + x] <- byte (min 255.0 (255.0 * min 1.0 (coverage.[x] / float n)))
+                elif stride = 0 then mask.[start + x] <- 0uy
+            emit row nextRow)
+
+    let private buildMaskAA left top (w: int) (h: int) (contours: (float * float) list list) (samples: int) (fillRule: FillRule) : byte[] =
+        let mask = Array.zeroCreate<byte> (w * h)
+        maskRuns left top w h contours samples fillRule mask w (fun row nextRow ->
             for y = row + 1 to nextRow - 1 do
-                Array.blit mask offset mask ((y - top) * w) w)
+                Array.blit mask ((row - top) * w) mask ((y - top) * w) w)
         mask
 
     let buildClipMaskAA w h contours samples fillRule =
@@ -1185,19 +1279,36 @@ module Raster =
             let struct (left, top, w, h) = maskBounds fb contours
             if w > 0 && h > 0 then
                 let n = max 1 samples
-                coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage ->
-                    for y = row to nextRow - 1 do
-                        for x = 0 to w - 1 do
-                            if coverage.[x] > 0.0 then
-                                let c =
-                                    match paint with
-                                    | Solid c -> c
-                                    | _ -> samplePaintAt paint (left + x) y
-                                let a = min 1.0 (coverage.[x] / float n)
-                                let alpha =
-                                    if glyph then TextCoverage.alpha (TextCoverage.row c * 256) c.A (byte (255.0 * a))
-                                    else byte (float c.A * a)
-                                putPixel fb (left + x) y { c with A = alpha })
+                let inline source (c: Color) (covered: float) =
+                    let a = min 1.0 (covered / float n)
+                    let alpha =
+                        if glyph then TextCoverage.alpha (TextCoverage.row c * 256) c.A (byte (255.0 * a))
+                        else byte (float c.A * a)
+                    Pixel.fromColorPremul { c with A = alpha }
+                match paint with
+                | Solid c ->
+                    coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage ->
+                        // maskBounds is already clipped to the framebuffer.
+                        let px = fb.Pixels
+                        // Interior pixels repeat the same coverage, so keep its source.
+                        let mutable last = 0.0
+                        let mutable src = 0u
+                        for y = row to nextRow - 1 do
+                            let offset = y * fb.W + left
+                            for x = 0 to w - 1 do
+                                let covered = coverage.[x]
+                                if covered > 0.0 then
+                                    if covered <> last then
+                                        last <- covered
+                                        src <- source c covered
+                                    px.[offset + x] <- blendPx src px.[offset + x])
+                | _ ->
+                    coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage ->
+                        for y = row to nextRow - 1 do
+                            for x = 0 to w - 1 do
+                                if coverage.[x] > 0.0 then
+                                    let c = samplePaintAt paint (left + x) y
+                                    putPx fb (left + x) y (source c coverage.[x]))
 
     let scanlineFillAA fb contours c samples fillRule =
         scanlinePaintAA false fb contours (Solid c) samples fillRule
@@ -1345,7 +1456,8 @@ module Raster =
         if ppem < 6.0 || ppem >= 24.0 then contours
         else expandGlyph (0.5 * min 1.0 ((24.0 - ppem) / 10.0)) contours
 
-    let internal rasterizeGlyphWith (font: Text.FontData) glyphId ppem aaSamples transform : GlyphBitmap option =
+    let private rasterizeOutline (font: Text.FontData) glyphId (ppem: float) aaSamples
+                                 (flatten: PathSeg list -> (float * float) list list) : GlyphBitmap option =
         match Text.tryGlyphBitmap font glyphId (int ppem) with
         | Some bmp ->
             Some (fromTextBitmapGlyph bmp)
@@ -1353,7 +1465,7 @@ module Raster =
             let outline = Text.glyphOutline font glyphId
             if outline.IsEmpty then None
             else
-                let contours = outline |> List.map transform |> flattenPath |> darkenGlyph ppem
+                let contours = flatten outline |> darkenGlyph ppem
                 // Compute tight bounding box
                 let mutable minX = infinity
                 let mutable minY = infinity
@@ -1384,9 +1496,15 @@ module Raster =
                                 buildClipMask bw bh localContours NonZero
                         Some { Alpha = alpha; W = bw; H = bh; BearingX = bx; BearingY = by; ByteSize = alpha.Length }
 
+    let internal rasterizeGlyphWith (font: Text.FontData) glyphId ppem aaSamples transform : GlyphBitmap option =
+        rasterizeOutline font glyphId ppem aaSamples (fun outline -> outline |> List.map transform |> flattenPath)
+
     let rasterizeGlyphBitmap (font: Text.FontData) (glyphId: int) (ppem: int) (subX: int) (subY: int) (aaSamples: int) : GlyphBitmap option =
         let scale = float ppem / Text.unitsPerEm font
-        rasterizeGlyphWith font glyphId (float ppem) aaSamples (Text.translatePathSeg (float subX * 0.25) (float subY * 0.25) scale)
+        let tx, ty = float subX * 0.25, float subY * 0.25
+        // Same arithmetic as Text.translatePathSeg, without the intermediate list.
+        let point (p: Vec2) = struct (float p.X * scale + tx, float p.Y * scale + ty)
+        rasterizeOutline font glyphId (float ppem) aaSamples (fun outline -> flattenPathWith point scale keepArc outline)
 
     let getCachedGlyphBitmap (font: Text.FontData) (glyphId: int) (ppem: int) (subX: int) (subY: int) (aaSamples: int) : GlyphBitmap option =
         let fontHash = Text.fontId font
@@ -1417,15 +1535,27 @@ module Raster =
 
     let blitGlyphSolid (fb: Framebuffer) (bmp: GlyphBitmap) (dstX: int) (dstY: int) (color: Color) =
         let offset = TextCoverage.row color * 256
-        for row = 0 to bmp.H - 1 do
-            let py = dstY + bmp.BearingY + row
-            if py >= 0 && py < fb.H then
-                for col = 0 to bmp.W - 1 do
-                    let a = bmp.Alpha.[row * bmp.W + col]
+        let left = dstX + bmp.BearingX
+        let top = dstY + bmp.BearingY
+        // Reject before negating the offsets (including Int32.MinValue).
+        if left > -bmp.W && left < fb.W && top > -bmp.H && top < fb.H then
+            let firstCol = max 0 (-left)
+            let lastCol = min (bmp.W - 1) (fb.W - 1 - left)
+            let mask = bmp.Alpha
+            let px = fb.Pixels
+            // Neighboring pixels often share coverage; keep its premultiplied source.
+            let mutable last = 0uy
+            let mutable src = 0u
+            for row = max 0 (-top) to min (bmp.H - 1) (fb.H - 1 - top) do
+                let maskRow = row * bmp.W
+                let dstRow = (top + row) * fb.W + left
+                for col = firstCol to lastCol do
+                    let a = mask.[maskRow + col]
                     if a > 0uy then
-                        let px = dstX + bmp.BearingX + col
-                        if px >= 0 && px < fb.W then
-                            putPixel fb px py { color with A = TextCoverage.alpha offset color.A a }
+                        if a <> last then
+                            last <- a
+                            src <- Pixel.fromColorPremul { color with A = TextCoverage.alpha offset color.A a }
+                        px.[dstRow + col] <- blendPx src px.[dstRow + col]
 
     let blitGlyphPaint (fb: Framebuffer) (bmp: GlyphBitmap) (dstX: int) (dstY: int) (paint: Paint) =
         for row = 0 to bmp.H - 1 do
@@ -2197,6 +2327,15 @@ module Raster =
     let transformVec (m: Matrix3x2) (x: float) (y: float) =
         (m.M11 * x + m.M21 * y + m.DX, m.M12 * x + m.M22 * y + m.DY)
 
+    let private transformArc (m: Matrix3x2) (rx: float) (ry: float) (rot: float) (sw: bool) =
+        // Flip sweep direction for reflective transforms (negative determinant)
+        let det = m.M11 * m.M22 - m.M12 * m.M21
+        let sw' = if det < 0.0 then not sw else sw
+        // For circular arcs (rx ≈ ry), rotation is irrelevant; skip to avoid
+        // floating-point artifacts from atan2 returning π for reflections
+        let rot' = if abs (rx - ry) < 0.001 then rot else rot + atan2 m.M12 m.M11
+        struct (rot', sw')
+
     let transformPathSeg (m: Matrix3x2) (seg: PathSeg) =
         let xf (v: Vec2) = Matrix3x2.transformVec2 m v
         match seg with
@@ -2206,16 +2345,18 @@ module Raster =
         | CubicTo (c1, c2, pt) -> CubicTo (xf c1, xf c2, xf pt)
         | ArcTo (rx, ry, rot, la, sw, pt) ->
             let scale = sqrt (m.M11 * m.M11 + m.M12 * m.M12)
-            // Flip sweep direction for reflective transforms (negative determinant)
-            let det = m.M11 * m.M22 - m.M12 * m.M21
-            let sw' = if det < 0.0 then not sw else sw
-            // For circular arcs (rx ≈ ry), rotation is irrelevant; skip to avoid
-            // floating-point artifacts from atan2 returning π for reflections
-            let rot' =
-                if abs (float rx - float ry) < 0.001 then rot
-                else rot + atan2 m.M12 m.M11
+            let struct (rot', sw') = transformArc m (float rx) (float ry) rot sw
             ArcTo (rx * scale, ry * scale, rot', la, sw', xf pt)
         | Close -> Close
+
+    /// flattenPath (List.map (transformPathSeg m) segs), without the
+    /// intermediate segments and points.
+    let private flattenTransformedPath (m: Matrix3x2) (segs: PathSeg list) =
+        let point (p: Vec2) =
+            let x, y = float p.X, float p.Y
+            struct (m.M11 * x + m.M21 * y + m.DX, m.M12 * x + m.M22 * y + m.DY)
+        let scale = sqrt (m.M11 * m.M11 + m.M12 * m.M12)
+        flattenPathWith point scale (transformArc m) segs
 
     let translatePathSeg (dx: float) (dy: float) (seg: PathSeg) =
         let tf (v: Vec2) = vec2 (float v.X + dx) (float v.Y + dy)
@@ -2741,7 +2882,7 @@ module Raster =
                 // additions separate, matching translatePathSeg then translation.
                 let point (p: Vec2) =
                     struct (float p.X * scale + x + m.DX, float p.Y * scale + y + m.DY)
-                let contours = flattenPathWith point scale outline |> darkenGlyph run.FontSize
+                let contours = flattenPathWith point scale keepArc outline |> darkenGlyph run.FontSize
                 let struct (left, top, w, h) = maskBounds fb contours
                 if w > 512 || h > 512 then fillGlyphAA fb contours paint samples
                 elif w > 0 && h > 0 then
@@ -2958,6 +3099,66 @@ module Raster =
                                     fpx.[i] <- if coverage = 255 then src else coveredPixel src dst coverage
         | _ -> invalidArg "cmd" "expected a box shadow"
 
+    // Without rotation or skew, source x depends only on the column and source
+    // y only on the row. The zero cross terms stay in the sums to keep the
+    // general loop's arithmetic. Only coordinates are precomputed: src may
+    // alias fb, so texels must be read as each pixel is drawn.
+    let private drawImageAxisAligned (fb: Framebuffer) (src: Framebuffer) (inv: Matrix3x2) (srcRect: Rect) (dstRect: Rect)
+                                     (smooth: bool) (x0: int) (y0: int) (x1: int) (y1: int) =
+        let dx, dy = float dstRect.Pos.X, float dstRect.Pos.Y
+        let dw, dh = float dstRect.Size.X, float dstRect.Size.Y
+        let sx, sy = float srcRect.Pos.X, float srcRect.Pos.Y
+        let sw, sh = float srcRect.Size.X, float srcRect.Size.Y
+        let center = if smooth then 0.5 else 0.0
+        let width = x1 - x0
+        // A left texel of -1 marks a column outside the destination rect.
+        let lefts = Array.create width (-1)
+        // Nearest sampling needs neither the right texel nor the fraction.
+        let rights = if smooth then Array.zeroCreate<int> width else Array.empty<int>
+        let fxs = if smooth then Array.zeroCreate<float> width else Array.empty<float>
+        for i = 0 to width - 1 do
+            let px = float (x0 + i) + 0.5
+            let u = (inv.M11 * px + inv.M21 * 0.5 + inv.DX - dx) / dw
+            if u >= 0.0 && u < 1.0 then
+                let sampleX = sx + u * sw - center
+                let texel = int (floor sampleX)
+                lefts.[i] <- clampIndex (src.W - 1) texel
+                if smooth then
+                    rights.[i] <- clampIndex (src.W - 1) (texel + 1)
+                    fxs.[i] <- sampleX - float texel
+        let spx = src.Pixels
+        let dpx = fb.Pixels
+        for y = y0 to y1 - 1 do
+            let py = float y + 0.5
+            let v = (inv.M12 * 0.5 + inv.M22 * py + inv.DY - dy) / dh
+            if v >= 0.0 && v < 1.0 then
+                let sampleY = sy + v * sh - center
+                let texel = int (floor sampleY)
+                let top = clampIndex (src.H - 1) texel * src.W
+                let row = y * fb.W + x0
+                if smooth then
+                    let fy = sampleY - float texel
+                    let bottom = clampIndex (src.H - 1) (texel + 1) * src.W
+                    for i = 0 to width - 1 do
+                        let left = lefts.[i]
+                        if left >= 0 then
+                            let fx = fxs.[i]
+                            let c00 = spx.[top + left]
+                            let pixel =
+                                if fx = 0.0 && fy = 0.0 then c00
+                                else
+                                    let right = rights.[i]
+                                    let c10 = spx.[top + right]
+                                    let c01 = spx.[bottom + left]
+                                    let c11 = spx.[bottom + right]
+                                    mixBilinear c00 c10 c01 c11 fx fy
+                            dpx.[row + i] <- blendPx pixel dpx.[row + i]
+                else
+                    for i = 0 to width - 1 do
+                        let left = lefts.[i]
+                        if left >= 0 then
+                            dpx.[row + i] <- blendPx spx.[top + left] dpx.[row + i]
+
     let rec dispatchWithTransform (fb: Framebuffer) (m: Matrix3x2) (cmd: Cmd) =
         let isIdentity (m: Matrix3x2) =
             m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0 && m.DX = 0.0 && m.DY = 0.0
@@ -3057,31 +3258,36 @@ module Raster =
                 let x1 = min fb.W (int (ceil (float (max (max p0.X p1.X) (max p2.X p3.X)))))
                 let y1 = min fb.H (int (ceil (float (max (max p0.Y p1.Y) (max p2.Y p3.Y)))))
                 let inv = Matrix3x2.inverse m
-                let sx, sy = float srcRect.Pos.X, float srcRect.Pos.Y
-                let sw, sh = float srcRect.Size.X, float srcRect.Size.Y
-                let spx = src.Pixels
-                let dpx = fb.Pixels
-                for y = y0 to y1 - 1 do
-                    // Scalar transformVec2: avoid two records per pixel and
-                    // keep the original operation order at texel boundaries.
-                    let py = float y + 0.5
-                    let rowX = inv.M21 * py
-                    let rowY = inv.M22 * py
-                    let row = y * fb.W
-                    for x = x0 to x1 - 1 do
-                        let px = float x + 0.5
-                        let u = (inv.M11 * px + rowX + inv.DX - dx) / dw
-                        let v = (inv.M12 * px + rowY + inv.DY - dy) / dh
-                        if u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0 then
-                            let sampleX, sampleY = sx + u * sw, sy + v * sh
-                            let pixel =
-                                if smooth then sampleBilinear src (sampleX - 0.5) (sampleY - 0.5)
-                                else
-                                    let ix = clampIndex (src.W - 1) (int (floor sampleX))
-                                    let iy = clampIndex (src.H - 1) (int (floor sampleY))
-                                    spx.[iy * src.W + ix]
-                            let index = row + x
-                            dpx.[index] <- blendPx pixel dpx.[index]
+                // Coordinate buffers only pay off when shared by several rows.
+                // Test y1 > y0 first so the subtraction cannot overflow.
+                if x1 > x0 && y1 > y0 && y1 - y0 > 1 && inv.M12 = 0.0 && inv.M21 = 0.0 then
+                    drawImageAxisAligned fb src inv srcRect dstRect smooth x0 y0 x1 y1
+                else
+                    let sx, sy = float srcRect.Pos.X, float srcRect.Pos.Y
+                    let sw, sh = float srcRect.Size.X, float srcRect.Size.Y
+                    let spx = src.Pixels
+                    let dpx = fb.Pixels
+                    for y = y0 to y1 - 1 do
+                        // Scalar transformVec2: avoid two records per pixel and
+                        // keep the original operation order at texel boundaries.
+                        let py = float y + 0.5
+                        let rowX = inv.M21 * py
+                        let rowY = inv.M22 * py
+                        let row = y * fb.W
+                        for x = x0 to x1 - 1 do
+                            let px = float x + 0.5
+                            let u = (inv.M11 * px + rowX + inv.DX - dx) / dw
+                            let v = (inv.M12 * px + rowY + inv.DY - dy) / dh
+                            if u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0 then
+                                let sampleX, sampleY = sx + u * sw, sy + v * sh
+                                let pixel =
+                                    if smooth then sampleBilinear src (sampleX - 0.5) (sampleY - 0.5)
+                                    else
+                                        let ix = clampIndex (src.W - 1) (int (floor sampleX))
+                                        let iy = clampIndex (src.H - 1) (int (floor sampleY))
+                                        spx.[iy * src.W + ix]
+                                let index = row + x
+                                dpx.[index] <- blendPx pixel dpx.[index]
         | BoxShadow _ -> drawShadow fb m None cmd
         | DrawBorder (r, top, right, bottom, left, tl, tr, br, bl) ->
             let x0 = float r.Pos.X
@@ -3412,11 +3618,17 @@ module Raster =
                         fillTri fb p0 p2 p3 c
             | FillPath (segs, paint, fillRule) ->
                 let paint' = transformPaint m paint
-                let segs' = segs |> List.map (transformPathSeg m)
-                match tryRectClip segs' with
+                // Only the shapes tryRectClip accepts need a transformed list.
+                let rectClip =
+                    match segs with
+                    | [MoveTo _; LineTo _; LineTo _; LineTo _]
+                    | [MoveTo _; LineTo _; LineTo _; LineTo _; Close] ->
+                        segs |> List.map (transformPathSeg m) |> tryRectClip
+                    | _ -> None
+                match rectClip with
                 | Some (x, y, w, h) -> fillPaintRect fb x y w h paint'
                 | None ->
-                    let contours = flattenPath segs'
+                    let contours = flattenTransformedPath m segs
                     scanlineFillPaintAA fb contours paint' aaSamples fillRule
             | FillCircle (center, radius, c) ->
                 let path = circleToPath center radius 64 |> List.map (transformPathSeg m)
@@ -3498,17 +3710,18 @@ module Raster =
                         let tmp = copyRegion fb 0 0 fb.W fb.H
                         cmds |> List.iter (dispatchWithTransformAA tmp m aaSamples)
                         if w > 0 && h > 0 then
-                            let mask = buildMaskAA left top w h contours aaSamples fillRule
-                            let tpx = tmp.Pixels
-                            let fpx = fb.Pixels
-                            for y = 0 to h - 1 do
-                                let row = (top + y) * fb.W + left
-                                for x = 0 to w - 1 do
-                                    let i = row + x
-                                    let coverage = int mask.[y * w + x]
-                                    if coverage = 255 then fpx.[i] <- tpx.[i]
-                                    elif coverage > 0 then
-                                        fpx.[i] <- coveredPixel tpx.[i] fpx.[i] coverage
+                            let maskRow = Array.zeroCreate<byte> w
+                            maskRuns left top w h contours aaSamples fillRule maskRow 0 (fun row nextRow ->
+                                let tpx = tmp.Pixels
+                                let fpx = fb.Pixels
+                                for y = row to nextRow - 1 do
+                                    let start = y * fb.W + left
+                                    for x = 0 to w - 1 do
+                                        let i = start + x
+                                        let coverage = int maskRow.[x]
+                                        if coverage = 255 then fpx.[i] <- tpx.[i]
+                                        elif coverage > 0 then
+                                            fpx.[i] <- coveredPixel tpx.[i] fpx.[i] coverage)
                         releaseTempFb tmp
             | Group (xform, opacity, cmds) ->
                 let combined = Matrix3x2.multiply xform m
