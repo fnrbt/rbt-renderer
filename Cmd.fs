@@ -55,6 +55,10 @@ type Cmd =
     | DrawBorder of rect: Rect * top: BorderSide * right: BorderSide * bottom: BorderSide * left: BorderSide * tl: float<px> * tr: float<px> * br: float<px> * bl: float<px>
     | BackdropFilter of clipPath: PathSeg list * fillRule: FillRule * filters: Filter list * cmds: Cmd list
     | Group3D of xform: Matrix4x4 * opacity: float * cmds: Cmd list
+    /// Retained-framebuffer partial repaint. `baseFrameId = 0L` (or `dirty = None`)
+    /// stamps a full frame into the backend's retained buffer; otherwise a hit matching
+    /// `baseFrameId` clears and repaints only `dirty`, and a miss runs `fallback.Value`.
+    | DamagePatch of frameId: int64 * baseFrameId: int64 * dirty: Rect option * patchCmds: Cmd list * fallback: Lazy<Cmd list>
 #if RBT
     /// Execute the same pixel-space shader directly on hosts without a GL context.
     | ShaderFill of rect: Rect * fragmentShader: (Gpu.vec2 -> Gpu.vec4)
@@ -140,6 +144,8 @@ module Cmd =
         | BackdropFilter (path, rule, filters, children) ->
             BackdropFilter (path, rule, filters, shapeChildren children)
         | Group3D (xform, _, children) -> Group3D (xform, 1.0, shapeChildren children)
+        | DamagePatch (fid, bfid, dirty, patch, fallback) ->
+            DamagePatch (fid, bfid, dirty, shapeChildren patch, lazy (shapeChildren fallback.Value))
 #if !FABLE_COMPILER
         | ShaderFill (r, _) -> FillRect (r, Color.white)
 #if !RBT

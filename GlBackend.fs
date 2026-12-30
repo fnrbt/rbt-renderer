@@ -813,6 +813,8 @@ void main() {
         let mvp = transformToMat4 m orthoBase
         match cmd with
         | WithShape (_, cmds) -> cmds |> List.iter (dispatch st orthoBase m softFb)
+        | DamagePatch (_, _, _, _, fallback) ->
+            fallback.Value |> List.iter (dispatch st orthoBase m softFb)
         | RetainedGlesLayer (bounds, layer) ->
             let frame =
                 { Bounds = bounds
