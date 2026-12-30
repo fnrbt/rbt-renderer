@@ -4516,10 +4516,14 @@ module Raster =
         let mutable targetH = 1
         let mutable externalTarget = false
         let ensureFreshFb () =
+            match retainedFb with
+            | Some prev when prev.W = targetW && prev.H = targetH ->
+                fb <- prev
+            | _ ->
 #if !RBT
-            fb <- Framebuffer.ofArray (System.GC.AllocateUninitializedArray<uint32>(targetW * targetH)) targetW targetH
+                fb <- Framebuffer.ofArray (System.GC.AllocateUninitializedArray<uint32>(targetW * targetH)) targetW targetH
 #else
-            fb <- Framebuffer.ofArray (Array.zeroCreate<uint32>(targetW * targetH)) targetW targetH
+                fb <- Framebuffer.ofArray (Array.zeroCreate<uint32>(targetW * targetH)) targetW targetH
 #endif
         let isPureTranslate (m: Matrix3x2) =
             m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0
