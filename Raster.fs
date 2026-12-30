@@ -3191,6 +3191,11 @@ module Raster =
                     blit bmp
 #endif
 
+#if !RBT
+    let private glyphRunBmpScratch = new System.Threading.ThreadLocal<GlyphBitmap option[]>(fun () -> [||])
+    let private glyphRunHitScratch = new System.Threading.ThreadLocal<bool[]>(fun () -> [||])
+#endif
+
     let private drawGlyphs (fb: Framebuffer) (m: Matrix3x2) aaSamples (origin: Vec2) (runs: Text.GlyphRun list) paint =
         let ox, oy = float origin.X, float origin.Y
         let paint' = transformPaint m paint
@@ -3212,6 +3217,92 @@ module Raster =
             let deviceSize = run.FontSize * sqrt (m.M21 * m.M21 + m.M22 * m.M22)
             let cacheFractional = not exactBitmapSize && isPureTranslation m && ppem >= 1 && ppem <= 128
 #endif
+            if useBitmapCache && run.Glyphs.Length > 0 then
+#if !RBT
+                let glyphs = run.Glyphs
+                let count = glyphs.Length
+                let fontHash = Text.fontId run.Font
+                let mutable bmps = glyphRunBmpScratch.Value
+                let mutable hits = glyphRunHitScratch.Value
+                if bmps.Length < count then
+                    bmps <- Array.zeroCreate<GlyphBitmap option> count
+                    hits <- Array.zeroCreate<bool> count
+                    glyphRunBmpScratch.Value <- bmps
+                    glyphRunHitScratch.Value <- hits
+                let mutable missCount = 0
+                lock glyphCacheLock (fun () ->
+                    for i = 0 to count - 1 do
+                        let g = glyphs.[i]
+                        let wx = ox + g.X + m.DX
+                        let wy = oy + g.Y + m.DY
+                        let dstX = int (floor wx)
+                        let dstY = int (floor wy)
+                        let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
+                        let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
+                        let key = { FontHash = fontHash; GlyphId = g.GlyphId; Ppem = ppem; SubX = subX; SubY = subY; AaSamples = cacheSamples }
+                        let mutable entry : GlyphBitmap option = None
+                        if glyphBitmapCache.TryGetValue(key, &entry) then
+                            bmps.[i] <- entry
+                            hits.[i] <- true
+                        else
+                            hits.[i] <- false
+                            missCount <- missCount + 1)
+                if missCount > 0 then
+                    for i = 0 to count - 1 do
+                        if not hits.[i] then
+                            let g = glyphs.[i]
+                            let wx = ox + g.X + m.DX
+                            let wy = oy + g.Y + m.DY
+                            let dstX = int (floor wx)
+                            let dstY = int (floor wy)
+                            let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
+                            let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
+                            bmps.[i] <- rasterizeGlyphBitmap run.Font g.GlyphId ppem subX subY cacheSamples
+                    lock glyphCacheLock (fun () ->
+                        for i = 0 to count - 1 do
+                            if not hits.[i] then
+                                let g = glyphs.[i]
+                                let wx = ox + g.X + m.DX
+                                let wy = oy + g.Y + m.DY
+                                let dstX = int (floor wx)
+                                let dstY = int (floor wy)
+                                let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
+                                let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
+                                let key = { FontHash = fontHash; GlyphId = g.GlyphId; Ppem = ppem; SubX = subX; SubY = subY; AaSamples = cacheSamples }
+                                if not (glyphBitmapCache.ContainsKey key) then
+                                    let glyph = bmps.[i]
+                                    let cost = match glyph with Some bmp -> max 1 bmp.ByteSize | None -> 256
+                                    if glyphCacheTotalBytes + cost > glyphCacheBudget then
+                                        glyphBitmapCache.Clear()
+                                        glyphCacheTotalBytes <- 0
+                                    glyphBitmapCache.[key] <- glyph
+                                    glyphCacheTotalBytes <- glyphCacheTotalBytes + cost)
+                for i = 0 to count - 1 do
+                    match bmps.[i] with
+                    | Some bmp ->
+                        let g = glyphs.[i]
+                        let dstX = int (floor (ox + g.X + m.DX))
+                        let dstY = int (floor (oy + g.Y + m.DY))
+                        match paint' with
+                        | Solid c -> blitGlyphSolid fb bmp dstX dstY c
+                        | _ -> blitGlyphPaint fb bmp dstX dstY paint'
+                    | None -> ()
+#else
+                for g in run.Glyphs do
+                    let wx = ox + g.X + m.DX
+                    let wy = oy + g.Y + m.DY
+                    let dstX = int (floor wx)
+                    let dstY = int (floor wy)
+                    let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
+                    let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
+                    match getCachedGlyphBitmap run.Font g.GlyphId ppem subX subY cacheSamples with
+                    | Some bmp ->
+                        match paint' with
+                        | Solid c -> blitGlyphSolid fb bmp dstX dstY c
+                        | _ -> blitGlyphPaint fb bmp dstX dstY paint'
+                    | None -> ()
+#endif
+            else
             for g in run.Glyphs do
                 if useBitmapCache then
                     let wx = ox + g.X + m.DX
@@ -4274,22 +4365,23 @@ module Raster =
                             let mask = buildMaskAA left top w h contours aaSamples fillRule
                             drawShadow fb m (Some (left, top, w, h, mask)) shadow
                     | _ ->
-                        let tmp = copyRegion fb 0 0 fb.W fb.H
-                        cmds |> List.iter (dispatchWithTransformAA tmp m aaSamples)
                         if w > 0 && h > 0 then
+                            let tmp = copyRegion fb left top w h
+                            let m' = { m with DX = m.DX - float left; DY = m.DY - float top }
+                            cmds |> List.iter (dispatchWithTransformAA tmp m' aaSamples)
                             let maskRow = Array.zeroCreate<byte> w
                             maskRuns left top w h contours aaSamples fillRule maskRow 0 (fun row nextRow ->
                                 let tpx = tmp.Pixels
                                 let fpx = fb.Pixels
                                 for y = row to nextRow - 1 do
-                                    let start = y * fb.W + left
+                                    let fStart = y * fb.W + left
+                                    let tStart = (y - top) * w
                                     for x = 0 to w - 1 do
-                                        let i = start + x
                                         let coverage = int maskRow.[x]
-                                        if coverage = 255 then fpx.[i] <- tpx.[i]
+                                        if coverage = 255 then fpx.[fStart + x] <- tpx.[tStart + x]
                                         elif coverage > 0 then
-                                            fpx.[i] <- coveredPixel tpx.[i] fpx.[i] coverage)
-                        releaseTempFb tmp
+                                            fpx.[fStart + x] <- coveredPixel tpx.[tStart + x] fpx.[fStart + x] coverage)
+                            releaseTempFb tmp
             | Group (xform, opacity, cmds) ->
                 let combined = Matrix3x2.multiply xform m
                 if opacity >= 1.0 then
@@ -4326,10 +4418,14 @@ module Raster =
                 let fpx = fb.Pixels
                 for i = 0 to fb.Px.Length - 1 do
                     let sc = tpx.[i]
-                    let maskAlpha = float (Pixel.a mpx.[i]) / 255.0
-                    if Pixel.a sc > 0uy && maskAlpha > 0.0 then
-                        let sc' = applyOpacity sc maskAlpha
-                        fpx.[i] <- blendPx sc' fpx.[i]
+                    if sc >>> 24 <> 0u then
+                        let ma = Pixel.a mpx.[i]
+                        if ma = 255uy then
+                            fpx.[i] <- blendPx sc fpx.[i]
+                        elif ma > 0uy then
+                            let sc' = applyOpacity sc (float ma / 255.0)
+                            if sc' >>> 24 <> 0u then
+                                fpx.[i] <- blendPx sc' fpx.[i]
                 releaseTempFb tmp
                 releaseTempFb maskFb
             | StrokeToFill (segs, style, paint, fillRule) ->
