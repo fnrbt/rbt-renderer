@@ -3533,6 +3533,9 @@ module Raster =
             { Lefts = [||]; Rights = [||]; Fractions = [||]; FirstColumn = 0; ColumnCount = 0
               SampleYs = [||]; Slots = [||] })
 
+    let private rowScratch =
+        new System.Threading.ThreadLocal<uint32[] * uint32[]>(fun () -> ([||], [||]))
+
     let private sameItems<'T when 'T :> System.IEquatable<'T>> (a: 'T[]) (b: 'T[]) : bool =
         System.MemoryExtensions.SequenceEqual<'T>(System.ReadOnlySpan<'T>(a), System.ReadOnlySpan<'T>(b))
 
@@ -3661,8 +3664,14 @@ module Raster =
                 if hit then ()
                 elif reuseRows then
                     if above.Length = 0 then
-                        above <- Array.zeroCreate<uint32> width
-                        below <- Array.zeroCreate<uint32> width
+                        let (sA, sB) = rowScratch.Value
+                        if sA.Length < width then
+                            above <- Array.zeroCreate<uint32> width
+                            below <- Array.zeroCreate<uint32> width
+                            rowScratch.Value <- (above, below)
+                        else
+                            above <- sA
+                            below <- sB
                     // Step down, or up when the image is flipped.
                     if aboveRow <> top && (belowRow = top || aboveRow = bottom) then
                         let pixels = above
