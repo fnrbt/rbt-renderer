@@ -277,6 +277,33 @@ module Raster =
             let t' = t - floor t
             if t' < 0.0 then t' + 1.0 else t'
 
+    let private sortedStopsArray (stops: GradientStop list) : GradientStop[] =
+        match stops with
+        | [] -> [||]
+        | [s] -> [| s |]
+        | first :: rest ->
+            let mutable prev = first.Offset
+            let mutable sorted = true
+            let mutable count = 1
+            let mutable cur = rest
+            while not cur.IsEmpty do
+                let h = cur.Head
+                if h.Offset < prev then sorted <- false
+                prev <- h.Offset
+                count <- count + 1
+                cur <- cur.Tail
+            if sorted then
+                let arr = Array.zeroCreate<GradientStop> count
+                let mutable i = 0
+                let mutable c = stops
+                while not c.IsEmpty do
+                    arr.[i] <- c.Head
+                    i <- i + 1
+                    c <- c.Tail
+                arr
+            else
+                stops |> List.sortBy (fun s -> s.Offset) |> List.toArray
+
     let sampleGradientStops (stops: GradientStop list) (t: float) =
         let sorted = stops |> List.sortBy (fun s -> s.Offset)
         match sorted with
@@ -639,7 +666,7 @@ module Raster =
             | NoPaint -> ()
             | Solid c -> fillRect fb (rect (float x0) (float y0) (float (x1 - x0)) (float (y1 - y0))) c
             | LinearGradient (p0, p1, stops, spread) ->
-                let sorted = stops |> List.sortBy (fun s -> s.Offset) |> List.toArray
+                let sorted = sortedStopsArray stops
                 let dx = float p1.X - float p0.X
                 let dy = float p1.Y - float p0.Y
                 let len2 = dx * dx + dy * dy
@@ -723,7 +750,7 @@ module Raster =
                                     px.[row + pxX] <- blendPx premul px.[row + pxX]
                                 tRaw <- tRaw + stepX
             | RadialGradient (center, radius, stops, spread) ->
-                let sorted = stops |> List.sortBy (fun s -> s.Offset) |> List.toArray
+                let sorted = sortedStopsArray stops
                 let r = float radius
                 if r < 0.0001 then
                     let c =
@@ -1549,7 +1576,7 @@ module Raster =
                                             let c = sampleGradientStopsSorted sorted (applySpread spread tRaw)
                                             px.[offset + x] <- blendPx (source c covered) px.[offset + x])
                     | ConicGradient (center, angle, stops, spread) ->
-                        let sorted = stops |> List.sortBy (fun s -> s.Offset) |> List.toArray
+                        let sorted = sortedStopsArray stops
                         let cx = float center.X
                         let cy = float center.Y
                         let pi2 = 2.0 * System.Math.PI
@@ -2722,10 +2749,13 @@ module Raster =
     /// Outline expansion after path coordinates have been transformed into device space.
     let strokeStyleInDeviceSpace (m: Matrix3x2) (style: StrokeStyle) =
         let scale = sqrt (abs (m.M11 * m.M22 - m.M12 * m.M21))
+        let dashArray =
+            if style.DashArray.IsEmpty || scale = 1.0 then style.DashArray
+            else style.DashArray |> List.map (fun d -> d * scale)
         { style with
             Paint = transformPaint m style.Paint
             Width = if style.Width = 0.0<px> then 1.0<px> else style.Width * scale
-            DashArray = style.DashArray |> List.map (fun d -> d * scale)
+            DashArray = dashArray
             DashOffset = style.DashOffset * scale }
 
     /// Outline expansion before the GL transform: compensate only exact hairlines.
@@ -3194,6 +3224,10 @@ module Raster =
 #if !RBT
     let private glyphRunBmpScratch = new System.Threading.ThreadLocal<GlyphBitmap option[]>(fun () -> [||])
     let private glyphRunHitScratch = new System.Threading.ThreadLocal<bool[]>(fun () -> [||])
+    let private glyphRunDstXScratch = new System.Threading.ThreadLocal<int[]>(fun () -> [||])
+    let private glyphRunDstYScratch = new System.Threading.ThreadLocal<int[]>(fun () -> [||])
+    let private glyphRunSubXScratch = new System.Threading.ThreadLocal<int[]>(fun () -> [||])
+    let private glyphRunSubYScratch = new System.Threading.ThreadLocal<int[]>(fun () -> [||])
 #endif
 
     let private drawGlyphs (fb: Framebuffer) (m: Matrix3x2) aaSamples (origin: Vec2) (runs: Text.GlyphRun list) paint =
@@ -3224,22 +3258,40 @@ module Raster =
                 let fontHash = Text.fontId run.Font
                 let mutable bmps = glyphRunBmpScratch.Value
                 let mutable hits = glyphRunHitScratch.Value
+                let mutable dstXs = glyphRunDstXScratch.Value
+                let mutable dstYs = glyphRunDstYScratch.Value
+                let mutable subXs = glyphRunSubXScratch.Value
+                let mutable subYs = glyphRunSubYScratch.Value
                 if bmps.Length < count then
                     bmps <- Array.zeroCreate<GlyphBitmap option> count
                     hits <- Array.zeroCreate<bool> count
+                    dstXs <- Array.zeroCreate<int> count
+                    dstYs <- Array.zeroCreate<int> count
+                    subXs <- Array.zeroCreate<int> count
+                    subYs <- Array.zeroCreate<int> count
                     glyphRunBmpScratch.Value <- bmps
                     glyphRunHitScratch.Value <- hits
+                    glyphRunDstXScratch.Value <- dstXs
+                    glyphRunDstYScratch.Value <- dstYs
+                    glyphRunSubXScratch.Value <- subXs
+                    glyphRunSubYScratch.Value <- subYs
+                let oxDx = ox + m.DX
+                let oyDy = oy + m.DY
+                for i = 0 to count - 1 do
+                    let g = glyphs.[i]
+                    let wx = oxDx + g.X
+                    let wy = oyDy + g.Y
+                    let dstX = int (floor wx)
+                    let dstY = int (floor wy)
+                    dstXs.[i] <- dstX
+                    dstYs.[i] <- dstY
+                    subXs.[i] <- int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
+                    subYs.[i] <- int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
                 let mutable missCount = 0
                 lock glyphCacheLock (fun () ->
                     for i = 0 to count - 1 do
                         let g = glyphs.[i]
-                        let wx = ox + g.X + m.DX
-                        let wy = oy + g.Y + m.DY
-                        let dstX = int (floor wx)
-                        let dstY = int (floor wy)
-                        let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
-                        let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
-                        let key = { FontHash = fontHash; GlyphId = g.GlyphId; Ppem = ppem; SubX = subX; SubY = subY; AaSamples = cacheSamples }
+                        let key = { FontHash = fontHash; GlyphId = g.GlyphId; Ppem = ppem; SubX = subXs.[i]; SubY = subYs.[i]; AaSamples = cacheSamples }
                         let mutable entry : GlyphBitmap option = None
                         if glyphBitmapCache.TryGetValue(key, &entry) then
                             bmps.[i] <- entry
@@ -3251,24 +3303,12 @@ module Raster =
                     for i = 0 to count - 1 do
                         if not hits.[i] then
                             let g = glyphs.[i]
-                            let wx = ox + g.X + m.DX
-                            let wy = oy + g.Y + m.DY
-                            let dstX = int (floor wx)
-                            let dstY = int (floor wy)
-                            let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
-                            let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
-                            bmps.[i] <- rasterizeGlyphBitmap run.Font g.GlyphId ppem subX subY cacheSamples
+                            bmps.[i] <- rasterizeGlyphBitmap run.Font g.GlyphId ppem subXs.[i] subYs.[i] cacheSamples
                     lock glyphCacheLock (fun () ->
                         for i = 0 to count - 1 do
                             if not hits.[i] then
                                 let g = glyphs.[i]
-                                let wx = ox + g.X + m.DX
-                                let wy = oy + g.Y + m.DY
-                                let dstX = int (floor wx)
-                                let dstY = int (floor wy)
-                                let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
-                                let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
-                                let key = { FontHash = fontHash; GlyphId = g.GlyphId; Ppem = ppem; SubX = subX; SubY = subY; AaSamples = cacheSamples }
+                                let key = { FontHash = fontHash; GlyphId = g.GlyphId; Ppem = ppem; SubX = subXs.[i]; SubY = subYs.[i]; AaSamples = cacheSamples }
                                 if not (glyphBitmapCache.ContainsKey key) then
                                     let glyph = bmps.[i]
                                     let cost = match glyph with Some bmp -> max 1 bmp.ByteSize | None -> 256
@@ -3280,9 +3320,8 @@ module Raster =
                 for i = 0 to count - 1 do
                     match bmps.[i] with
                     | Some bmp ->
-                        let g = glyphs.[i]
-                        let dstX = int (floor (ox + g.X + m.DX))
-                        let dstY = int (floor (oy + g.Y + m.DY))
+                        let dstX = dstXs.[i]
+                        let dstY = dstYs.[i]
                         match paint' with
                         | Solid c -> blitGlyphSolid fb bmp dstX dstY c
                         | _ -> blitGlyphPaint fb bmp dstX dstY paint'
@@ -3536,6 +3575,12 @@ module Raster =
     let private rowScratch =
         new System.Threading.ThreadLocal<uint32[] * uint32[]>(fun () -> ([||], [||]))
 
+    let private maskRowScratch =
+        new System.Threading.ThreadLocal<byte[]>(fun () -> [||])
+
+    let private imgColScratch =
+        new System.Threading.ThreadLocal<int[] * int[] * float[]>(fun () -> ([||], [||], [||]))
+
     let private sameItems<'T when 'T :> System.IEquatable<'T>> (a: 'T[]) (b: 'T[]) : bool =
         System.MemoryExtensions.SequenceEqual<'T>(System.ReadOnlySpan<'T>(a), System.ReadOnlySpan<'T>(b))
 
@@ -3610,21 +3655,6 @@ module Raster =
         let sw, sh = float srcRect.Size.X, float srcRect.Size.Y
         let center = if smooth then 0.5 else 0.0
         let width = x1 - x0
-        // A left texel of -1 marks a column outside the destination rect.
-        let lefts = Array.create width (-1)
-        // Nearest sampling needs neither the right texel nor the fraction.
-        let rights = if smooth then Array.zeroCreate<int> width else Array.empty<int>
-        let fxs = if smooth then Array.zeroCreate<float> width else Array.empty<float>
-        for i = 0 to width - 1 do
-            let px = float (x0 + i) + 0.5
-            let u = (inv.M11 * px + inv.M21 * 0.5 + inv.DX - dx) / dw
-            if u >= 0.0 && u < 1.0 then
-                let sampleX = sx + u * sw - center
-                let texel = int (floor sampleX)
-                lefts.[i] <- clampIndex (src.W - 1) texel
-                if smooth then
-                    rights.[i] <- clampIndex (src.W - 1) (texel + 1)
-                    fxs.[i] <- sampleX - float texel
         let spx = src.Pixels
         let dpx = fb.Pixels
 #if !RBT && !FABLE_COMPILER
@@ -3636,7 +3666,45 @@ module Raster =
         // Large images also keep finished rows between calls.
         let cache = retainedRows.Value
         let deviceScale = dh / abs inv.M22
-        let retain = separate && prepareRetained cache lefts rights fxs deviceScale (y1 - y0)
+        let visibleRows = y1 - y0
+        let mayRetain =
+            separate
+            && width >= 64 && width <= 8192 && visibleRows >= 2 && visibleRows <= 8192
+            && width * visibleRows >= minRetainedArea
+            && deviceScale > 0.0 && deviceScale < 1e12
+        let lefts, rights, fxs =
+            if mayRetain then
+                let l = Array.create width (-1)
+                let r = Array.zeroCreate<int> width
+                let f = Array.zeroCreate<float> width
+                (l, r, f)
+            else
+                let (pl, pr, pf) = imgColScratch.Value
+                let l = if pl.Length >= width then System.Array.Fill(pl, -1, 0, width); pl else Array.create width (-1)
+                let r = if smooth then (if pr.Length >= width then pr else Array.zeroCreate<int> width) else Array.empty<int>
+                let f = if smooth then (if pf.Length >= width then pf else Array.zeroCreate<float> width) else Array.empty<float>
+                if not (obj.ReferenceEquals(l, pl)) || not (obj.ReferenceEquals(r, pr)) || not (obj.ReferenceEquals(f, pf)) then
+                    imgColScratch.Value <- (l, r, f)
+                (l, r, f)
+#else
+        // A left texel of -1 marks a column outside the destination rect.
+        let lefts = Array.create width (-1)
+        // Nearest sampling needs neither the right texel nor the fraction.
+        let rights = if smooth then Array.zeroCreate<int> width else Array.empty<int>
+        let fxs = if smooth then Array.zeroCreate<float> width else Array.empty<float>
+#endif
+        for i = 0 to width - 1 do
+            let px = float (x0 + i) + 0.5
+            let u = (inv.M11 * px + inv.M21 * 0.5 + inv.DX - dx) / dw
+            if u >= 0.0 && u < 1.0 then
+                let sampleX = sx + u * sw - center
+                let texel = int (floor sampleX)
+                lefts.[i] <- clampIndex (src.W - 1) texel
+                if smooth then
+                    rights.[i] <- clampIndex (src.W - 1) (texel + 1)
+                    fxs.[i] <- sampleX - float texel
+#if !RBT && !FABLE_COMPILER
+        let retain = mayRetain && prepareRetained cache lefts rights fxs deviceScale visibleRows
         // Allocated by the first row that is not already in the cache.
         let mutable above = Array.empty<uint32>
         let mutable below = Array.empty<uint32>
@@ -3751,7 +3819,7 @@ module Raster =
         | Group (xform, _, cmds) ->
             let combined = Matrix3x2.multiply xform m
             cmds |> List.forall (addBounds bounds combined)
-        | FillRect (r, _) | DrawImage (_, _, r, _) when m.M12 = 0.0 && m.M21 = 0.0 ->
+        | FillRect (r, _) | FillRoundedRect (r, _, _) | FillRoundedRect4 (r, _, _, _, _, _) | DrawImage (_, _, r, _) when m.M12 = 0.0 && m.M21 = 0.0 ->
             let p, _, q, _ = transformRect m r
             small m.DX && small m.DY && small (float r.Pos.X) && small (float r.Pos.Y)
             && small (float r.Size.X) && small (float r.Size.Y)
@@ -4286,10 +4354,14 @@ module Raster =
                 scanlineFillAA fb contours c aaSamples EvenOdd
             | StrokePath (segs, style) ->
                 let style' = strokeStyleInDeviceSpace m style
-                let segs' = segs |> List.map (transformPathSeg m)
+                let isIdentity = m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0 && m.DX = 0.0 && m.DY = 0.0
+                let segs' = if isIdentity then segs else segs |> List.map (transformPathSeg m)
                 let contours = flattenStrokePath segs'
+                let hasDash = not style'.DashArray.IsEmpty
+                let dashFloats = if hasDash then style'.DashArray |> List.map float else []
+                let dashOffset = float style'.DashOffset
                 for contour, closed in contours do
-                    let dashed = strokeDashes contour closed (style'.DashArray |> List.map float) (float style'.DashOffset)
+                    let dashed = if hasDash then strokeDashes contour closed dashFloats dashOffset else [ (contour, closed) ]
                     for sub, subClosed in dashed do
                         let outline = expandStroke sub subClosed style'
                         let outlineContours = flattenPath outline
@@ -4378,7 +4450,14 @@ module Raster =
                             let tmp = copyRegion fb left top w h
                             let m' = { m with DX = m.DX - float left; DY = m.DY - float top }
                             cmds |> List.iter (dispatchWithTransformAA tmp m' aaSamples)
+#if !RBT && !FABLE_COMPILER
+                            let mutable maskRow = maskRowScratch.Value
+                            if maskRow.Length < w then
+                                maskRow <- Array.zeroCreate<byte> w
+                                maskRowScratch.Value <- maskRow
+#else
                             let maskRow = Array.zeroCreate<byte> w
+#endif
                             maskRuns left top w h contours aaSamples fillRule maskRow 0 (fun row nextRow ->
                                 let tpx = tmp.Pixels
                                 let fpx = fb.Pixels
@@ -4398,12 +4477,20 @@ module Raster =
                 else
                     let tmp = getTempFb fb.W fb.H
                     cmds |> List.iter (dispatchWithTransformAA tmp combined aaSamples)
-                    let tpx = tmp.Pixels
-                    let fpx = fb.Pixels
-                    for i = 0 to tmp.Px.Length - 1 do
-                        let sc = applyOpacity tpx.[i] opacity
-                        if Pixel.a sc > 0uy then
-                            fpx.[i] <- blendPx sc fpx.[i]
+                    match tryAlphaBounds tmp with
+                    | Some (minX, minY, maxX, maxY) ->
+                        let tpx = tmp.Pixels
+                        let fpx = fb.Pixels
+                        for y = minY to maxY do
+                            let row = y * fb.W
+                            for x = minX to maxX do
+                                let i = row + x
+                                let raw = tpx.[i]
+                                if raw >>> 24 <> 0u then
+                                    let sc = applyOpacity raw opacity
+                                    if Pixel.a sc > 0uy then
+                                        fpx.[i] <- blendPx sc fpx.[i]
+                    | None -> ()
                     releaseTempFb tmp
             | TransparencyGroup (isolated, knockout, opacity, mode, mask, cmds) ->
                 dispatchTransparencyGroup fb m aaSamples None isolated knockout opacity mode mask cmds
@@ -4422,19 +4509,25 @@ module Raster =
                 maskCmds |> List.iter (dispatchWithTransformAA maskFb m aaSamples)
                 let tmp = getTempFb fb.W fb.H
                 cmds |> List.iter (dispatchWithTransformAA tmp m aaSamples)
-                let tpx = tmp.Pixels
-                let mpx = maskFb.Pixels
-                let fpx = fb.Pixels
-                for i = 0 to fb.Px.Length - 1 do
-                    let sc = tpx.[i]
-                    if sc >>> 24 <> 0u then
-                        let ma = Pixel.a mpx.[i]
-                        if ma = 255uy then
-                            fpx.[i] <- blendPx sc fpx.[i]
-                        elif ma > 0uy then
-                            let sc' = applyOpacity sc (float ma / 255.0)
-                            if sc' >>> 24 <> 0u then
-                                fpx.[i] <- blendPx sc' fpx.[i]
+                match tryAlphaBounds tmp with
+                | Some (minX, minY, maxX, maxY) ->
+                    let tpx = tmp.Pixels
+                    let mpx = maskFb.Pixels
+                    let fpx = fb.Pixels
+                    for y = minY to maxY do
+                        let row = y * fb.W
+                        for x = minX to maxX do
+                            let i = row + x
+                            let sc = tpx.[i]
+                            if sc >>> 24 <> 0u then
+                                let ma = Pixel.a mpx.[i]
+                                if ma = 255uy then
+                                    fpx.[i] <- blendPx sc fpx.[i]
+                                elif ma > 0uy then
+                                    let sc' = applyOpacity sc (float ma / 255.0)
+                                    if sc' >>> 24 <> 0u then
+                                        fpx.[i] <- blendPx sc' fpx.[i]
+                | None -> ()
                 releaseTempFb tmp
                 releaseTempFb maskFb
             | StrokeToFill (segs, style, paint, fillRule) ->

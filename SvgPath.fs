@@ -51,7 +51,11 @@ module SvgPath =
                 advance p
                 if not (eof p) && (peek p = '-' || peek p = '+') then advance p
                 while not (eof p) && isDigit (peek p) do advance p
-            try Some (float (p.Input.Substring(start, p.Pos - start)))
+            try
+                let mutable v = 0.0
+                if System.Double.TryParse(System.MemoryExtensions.AsSpan(p.Input, start, p.Pos - start), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, &v) then
+                    Some v
+                else None
             with _ -> None
 
     let private flag p : bool option =
@@ -125,7 +129,7 @@ module SvgPath =
         | 'Z' -> Some (fun _ _ -> parseClose ())
         | _ -> None
 
-    let private parseCmds (d: string) : PathCmd list =
+    let private parseCmds (d: string) : System.Collections.Generic.List<PathCmd> =
         let p = { Input = d; Pos = 0 }
         let cmds = System.Collections.Generic.List<PathCmd>()
         let mutable currentParser: (bool -> Parser -> PathCmd option) option = None
@@ -163,14 +167,14 @@ module SvgPath =
                         | None -> advance p
                     | None -> advance p
 
-        cmds |> System.Linq.Enumerable.ToList |> List.ofSeq
+        cmds
 
     // =========================================================================
     // PathCmd list → PathSeg list
     // =========================================================================
 
-    let private toPathSegs (cmds: PathCmd list) : PathSeg list =
-        let result = System.Collections.Generic.List<PathSeg>()
+    let private toPathSegs (cmds: System.Collections.Generic.List<PathCmd>) : PathSeg list =
+        let result = System.Collections.Generic.List<PathSeg>(cmds.Count)
         let mutable curX, curY = 0.0, 0.0
         let mutable startX, startY = 0.0, 0.0
         let mutable lastC2 : (float * float) option = None
