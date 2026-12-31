@@ -1,4 +1,5 @@
 namespace Rbt.Renderer
+#nowarn "9"
 
 open System
 open System.Runtime.InteropServices
@@ -25,6 +26,13 @@ void main() {
 
     type FboPool = { mutable Available: OffscreenTarget list; W: int; H: int }
 
+    type TexCacheEntry =
+        { mutable Texture: int
+          mutable W: int
+          mutable H: int
+          mutable SampleHash: uint64
+          mutable LastUsedFrame: int64 }
+
     type GlState =
         { mutable W: int; mutable H: int
           mutable Egl: Egl.EglContext
@@ -35,7 +43,13 @@ void main() {
           mutable FboPool: FboPool
           mutable ActiveFbo: int
           mutable ActiveClips: ((float * float) list list * FillRule) list
-          mutable TexCache: System.Collections.Generic.Dictionary<uint32[], int> }
+          mutable TexCache: System.Collections.Generic.Dictionary<uint32[], TexCacheEntry>
+          mutable FrameSerial: int64
+          mutable BgraUploadSupported: int // 0 = unknown, 1 = yes, -1 = fallback RGBA
+          mutable ScratchBytes: byte[]
+          mutable ScratchTex: int
+          mutable ScratchTexW: int
+          mutable ScratchTexH: int }
 
     let ortho (w: float32) (h: float32) : float32[] =
         // Column-major orthographic projection: (0,0) top-left, (w,h) bottom-right, z=[-1,1]
@@ -459,22 +473,84 @@ void main() {
         else
             Gl.glDisable(Gl.GL_STENCIL_TEST)
 
-    let uploadTexture (fb: Framebuffer) : int =
+    let private ensureScratchBytes (st: GlState) (minLen: int) : byte[] =
+        if isNull st.ScratchBytes || st.ScratchBytes.Length < minLen then
+            st.ScratchBytes <- Array.zeroCreate<byte> minLen
+        st.ScratchBytes
+
+    /// O(1) 16-tap deterministic content fingerprint so mutated reused arrays
+    /// (e.g. Wayland SHM ring slots) are updated in place via glTexSubImage2D
+    /// while unchanged textures hit the cache with 0 bytes copied!
+    let private sampleFbHash (fb: Framebuffer) : uint64 =
+        let spx = fb.Px.Span
+        let n = min spx.Length (fb.W * fb.H)
+        let mutable h = (uint64 fb.W <<< 32) ||| uint64 fb.H
+        if n > 0 then
+            let step = max 1 (n / 16)
+            let mutable i = 0
+            while i < n do
+                h <- (h ^^^ uint64 spx.[i]) * 1099511628211UL
+                i <- i + step
+            h <- (h ^^^ uint64 spx.[n - 1]) * 1099511628211UL
+        h
+
+    let private swizzleBgraToRgba (fb: Framebuffer) (bytes: byte[]) =
+        let spx = fb.Px.Span
+        let n = min spx.Length (fb.W * fb.H)
+        for i = 0 to n - 1 do
+            let px = spx.[i]
+            let o = i * 4
+            bytes.[o] <- Pixel.r px
+            bytes.[o + 1] <- Pixel.g px
+            bytes.[o + 2] <- Pixel.b px
+            bytes.[o + 3] <- Pixel.a px
+
+    let private uploadTexturePixels (st: GlState option) (tex: int) (fb: Framebuffer) (subImage: bool) =
+        Gl.glBindTexture(Gl.GL_TEXTURE_2D, tex)
+        let tryBgra =
+            match st with
+            | Some s -> s.BgraUploadSupported >= 0
+            | None -> true
+        let mutable uploadedBgra = false
+        if tryBgra then
+            // Drain any stale GL error before probing BGRA support once
+            match st with
+            | Some s when s.BgraUploadSupported = 0 -> Gl.glGetError() |> ignore
+            | _ -> ()
+            use pin = fb.Px.Pin()
+            let ptr = Microsoft.FSharp.NativeInterop.NativePtr.toNativeInt (Microsoft.FSharp.NativeInterop.NativePtr.ofVoidPtr<byte> pin.Pointer)
+            if subImage then
+                Gl.glTexSubImage2D(Gl.GL_TEXTURE_2D, 0, 0, 0, fb.W, fb.H, Gl.GL_BGRA_EXT, Gl.GL_UNSIGNED_BYTE, ptr)
+            else
+                Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_BGRA_EXT, fb.W, fb.H, 0, Gl.GL_BGRA_EXT, Gl.GL_UNSIGNED_BYTE, ptr)
+            match st with
+            | Some s when s.BgraUploadSupported = 0 ->
+                if Gl.glGetError() = 0 then
+                    s.BgraUploadSupported <- 1
+                    uploadedBgra <- true
+                else
+                    s.BgraUploadSupported <- -1
+            | _ ->
+                uploadedBgra <- true
+        if not uploadedBgra then
+            let needed = fb.W * fb.H * 4
+            let bytes =
+                match st with
+                | Some s -> ensureScratchBytes s needed
+                | None -> Array.zeroCreate<byte> needed
+            swizzleBgraToRgba fb bytes
+            let h = GCHandle.Alloc(bytes, GCHandleType.Pinned)
+            try
+                if subImage then
+                    Gl.glTexSubImage2D(Gl.GL_TEXTURE_2D, 0, 0, 0, fb.W, fb.H, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, h.AddrOfPinnedObject())
+                else
+                    Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_RGBA, fb.W, fb.H, 0, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, h.AddrOfPinnedObject())
+            finally h.Free()
+
+    let uploadTextureWithState (st: GlState option) (fb: Framebuffer) : int =
         let mutable tex = 0
         Gl.glGenTextures(1, &tex)
-        Gl.glBindTexture(Gl.GL_TEXTURE_2D, tex)
-        // Upload premultiplied RGBA pixels (fb.Px is packed BGRA uint32)
-        let spx = fb.Px.Span
-        let bytes = Array.zeroCreate<byte> (fb.W * fb.H * 4)
-        for i = 0 to fb.Px.Length - 1 do
-            let px = spx.[i]
-            bytes.[i*4] <- Pixel.r px
-            bytes.[i*4+1] <- Pixel.g px
-            bytes.[i*4+2] <- Pixel.b px
-            bytes.[i*4+3] <- Pixel.a px
-        let h = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-        try Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_RGBA, fb.W, fb.H, 0, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, h.AddrOfPinnedObject())
-        finally h.Free()
+        uploadTexturePixels st tex fb false
         Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MIN_FILTER, Gl.GL_LINEAR)
         Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MAG_FILTER, Gl.GL_LINEAR)
         Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_WRAP_S, Gl.GL_CLAMP_TO_EDGE)
@@ -482,33 +558,75 @@ void main() {
         Gl.glBindTexture(Gl.GL_TEXTURE_2D, 0)
         tex
 
+    let uploadTexture (fb: Framebuffer) : int =
+        uploadTextureWithState None fb
+
     let getOrUploadTexture (st: GlState) (fb: Framebuffer) : int =
-        // Use underlying array as cache key (image paint framebuffers are always array-backed)
         let cacheKey =
             match Framebuffer.tryGetArray fb with
             | Some arr -> arr
             | None -> null
         if cacheKey <> null then
+            let hash = sampleFbHash fb
             match st.TexCache.TryGetValue(cacheKey) with
-            | true, tex -> tex
+            | true, entry ->
+                entry.LastUsedFrame <- st.FrameSerial
+                if entry.W = fb.W && entry.H = fb.H && entry.SampleHash = hash then
+                    // Zero-copy cache hit: 0 CPU bytes copied, 0 glTexImage2D calls
+                    entry.Texture
+                elif entry.W = fb.W && entry.H = fb.H then
+                    // Same dimensions, mutated content: in-place GL_BGRA glTexSubImage2D
+                    uploadTexturePixels (Some st) entry.Texture fb true
+                    Gl.glBindTexture(Gl.GL_TEXTURE_2D, 0)
+                    entry.SampleHash <- hash
+                    entry.Texture
+                else
+                    // Resized backing: replace texture storage in place
+                    uploadTexturePixels (Some st) entry.Texture fb false
+                    Gl.glBindTexture(Gl.GL_TEXTURE_2D, 0)
+                    entry.W <- fb.W
+                    entry.H <- fb.H
+                    entry.SampleHash <- hash
+                    entry.Texture
             | _ ->
-                let tex = uploadTexture fb
-                st.TexCache.[cacheKey] <- tex
+                let tex = uploadTextureWithState (Some st) fb
+                st.TexCache.[cacheKey] <-
+                    { Texture = tex; W = fb.W; H = fb.H; SampleHash = hash; LastUsedFrame = st.FrameSerial }
                 tex
-        else uploadTexture fb
+        else uploadTextureWithState (Some st) fb
 
     let private releaseTransientTexture (st: GlState) fb =
         match Framebuffer.tryGetArray fb with
         | Some pixels ->
-            let mutable tex = 0
-            if st.TexCache.Remove(pixels, &tex) then Gl.glDeleteTextures(1, &tex)
+            let mutable entry = Unchecked.defaultof<TexCacheEntry>
+            if st.TexCache.Remove(pixels, &entry) then
+                let mutable tex = entry.Texture
+                Gl.glDeleteTextures(1, &tex)
         | None -> ()
+
+    let private evictStaleTexCache (st: GlState) (maxAgeFrames: int64) =
+        if st.TexCache.Count > 32 then
+            let stale = ResizeArray<uint32[]>()
+            for kvp in st.TexCache do
+                if st.FrameSerial - kvp.Value.LastUsedFrame > maxAgeFrames then
+                    stale.Add kvp.Key
+            for key in stale do
+                let mutable entry = Unchecked.defaultof<TexCacheEntry>
+                if st.TexCache.Remove(key, &entry) then
+                    let mutable t = entry.Texture
+                    Gl.glDeleteTextures(1, &t)
 
     let flushTexCache (st: GlState) =
         for kvp in st.TexCache do
-            let mutable t = kvp.Value
+            let mutable t = kvp.Value.Texture
             Gl.glDeleteTextures(1, &t)
         st.TexCache.Clear()
+        if st.ScratchTex <> 0 then
+            let mutable t = st.ScratchTex
+            Gl.glDeleteTextures(1, &t)
+            st.ScratchTex <- 0
+            st.ScratchTexW <- 0
+            st.ScratchTexH <- 0
 
     let captureCurrentFbToTexture (w: int) (h: int) : int =
         let mutable tex = 0
@@ -754,6 +872,57 @@ void main() {
         Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_WRAP_T, Gl.GL_CLAMP_TO_EDGE)
         texture
 
+    /// Reuse a persistent scratch texture + row-flip copy for GL_BGRA uploads, avoiding
+    /// per-frame glGenTextures/glDeleteTextures and BGRA->RGBA byte swizzles.
+    let private uploadTopDownToScratchTex (st: GlState) (fb: Framebuffer) : int =
+        let w, h = fb.W, fb.H
+        let needAlloc = st.ScratchTex = 0 || st.ScratchTexW <> w || st.ScratchTexH <> h
+        if st.ScratchTex = 0 then
+            let mutable t = 0
+            Gl.glGenTextures(1, &t)
+            st.ScratchTex <- t
+        Gl.glBindTexture(Gl.GL_TEXTURE_2D, st.ScratchTex)
+        if needAlloc then
+            Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MIN_FILTER, Gl.GL_NEAREST)
+            Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MAG_FILTER, Gl.GL_NEAREST)
+            Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_WRAP_S, Gl.GL_CLAMP_TO_EDGE)
+            Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_WRAP_T, Gl.GL_CLAMP_TO_EDGE)
+            st.ScratchTexW <- w
+            st.ScratchTexH <- h
+        let bytes = ensureScratchBytes st (w * h * 4)
+        let mutable uploadedBgra = false
+        if st.BgraUploadSupported >= 0 then
+            if st.BgraUploadSupported = 0 then Gl.glGetError() |> ignore
+            // Flip rows in bulk (1 row memcpy per scanline, ZERO per-pixel BGRA->RGBA swizzle)
+            let srcU32 = fb.Px.Span
+            let dstU32 = MemoryMarshal.Cast<byte, uint32>(Span<byte>(bytes, 0, w * h * 4))
+            for y = 0 to h - 1 do
+                srcU32.Slice(y * w, w).CopyTo(dstU32.Slice((h - 1 - y) * w, w))
+            let handle = GCHandle.Alloc(bytes, GCHandleType.Pinned)
+            try
+                if needAlloc then
+                    Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_BGRA_EXT, w, h, 0, Gl.GL_BGRA_EXT, Gl.GL_UNSIGNED_BYTE, handle.AddrOfPinnedObject())
+                else
+                    Gl.glTexSubImage2D(Gl.GL_TEXTURE_2D, 0, 0, 0, w, h, Gl.GL_BGRA_EXT, Gl.GL_UNSIGNED_BYTE, handle.AddrOfPinnedObject())
+            finally handle.Free()
+            if st.BgraUploadSupported = 0 then
+                if Gl.glGetError() = 0 then
+                    st.BgraUploadSupported <- 1
+                    uploadedBgra <- true
+                else
+                    st.BgraUploadSupported <- -1
+            else uploadedBgra <- true
+        if not uploadedBgra then
+            writeTransparencyBytes fb bytes
+            let handle = GCHandle.Alloc(bytes, GCHandleType.Pinned)
+            try
+                if needAlloc then
+                    Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_RGBA, w, h, 0, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, handle.AddrOfPinnedObject())
+                else
+                    Gl.glTexSubImage2D(Gl.GL_TEXTURE_2D, 0, 0, 0, w, h, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, handle.AddrOfPinnedObject())
+            finally handle.Free()
+        st.ScratchTex
+
     /// CPU callbacks use the same full-frame, top-left BGRA PixelPass contract
     /// as Raster. Keep adjacent passes on the CPU and upload only at the next
     /// GPU pass (or the final composite).
@@ -933,8 +1102,9 @@ void main() {
                 restoreMainState st
         | ColorManagedGroup4 _ ->
             Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, st.ActiveFbo)
-            let bytes = Array.zeroCreate<byte> (st.W * st.H * 4)
-            let backdrop = Framebuffer.create st.W st.H (Color.rgba 0uy 0uy 0uy 0uy)
+            let bytes = ensureScratchBytes st (st.W * st.H * 4)
+            let backdropArr = Array.zeroCreate<uint32> (st.W * st.H)
+            let backdrop = Framebuffer.ofArray backdropArr st.W st.H
             readTransparencyPixels backdrop bytes
             let clipActive = Gl.glIsEnabled(Gl.GL_STENCIL_TEST) <> 0uy
             if softFbHasPixels then
@@ -946,19 +1116,18 @@ void main() {
                 pending.Clear()
                 Gl.glDisable(Gl.GL_STENCIL_TEST)
                 Gl.glDisable(Gl.GL_BLEND)
-                let texture = uploadTransparencyPixels backdrop bytes
+                let texture = uploadTopDownToScratchTex st backdrop
                 drawFullscreenQuad (GlslCompiler.buildPassthroughShader ()) texture 0
-                deleteTexture texture
                 restoreMainState st
                 softFbHasPixels <- false
-            let pixels = backdrop.Px.ToArray()
             let scratch = Framebuffer.create st.W st.H (Color.rgba 0uy 0uy 0uy 0uy)
             Gl.glDisable(Gl.GL_STENCIL_TEST)
             let renderObject commands : ComponentCompositor.RasterRect =
                 scratch.Px.Span.Clear()
                 let target = renderToOffscreen st orthoBase m scratch commands st.W st.H
                 Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, target.Fbo)
-                let output = Framebuffer.create st.W st.H (Color.rgba 0uy 0uy 0uy 0uy)
+                let outArr = Array.zeroCreate<uint32> (st.W * st.H)
+                let output = Framebuffer.ofArray outArr st.W st.H
                 readTransparencyPixels output bytes
                 let dest = output.Px.Span
                 let fallback = scratch.Px.Span
@@ -968,16 +1137,15 @@ void main() {
                 releaseFbo st.FboPool target
                 Gl.glDisable(Gl.GL_STENCIL_TEST)
                 restoreMainState st
-                { ComponentCompositor.RasterRect.X = 0; Y = 0; Width = st.W; Height = st.H; Pixels = output.Px.ToArray() }
+                { ComponentCompositor.RasterRect.X = 0; Y = 0; Width = st.W; Height = st.H; Pixels = outArr }
             let bounds _ : ComponentCompositor.Bounds = { X = 0; Y = 0; Width = st.W; Height = st.H }
-            ComponentCompositor.render st.W st.H pixels renderObject bounds cmd
-            pixels.AsSpan().CopyTo(backdrop.Px.Span)
+            // Compose directly in-place into backdropArr (zero ToArray / CopyTo round-trips)
+            ComponentCompositor.render st.W st.H backdropArr renderObject bounds cmd
             Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, st.ActiveFbo)
             restoreParentStencil clipActive
-            let texture = uploadTransparencyPixels backdrop bytes
+            let texture = uploadTopDownToScratchTex st backdrop
             Gl.glDisable(Gl.GL_BLEND)
             drawFullscreenQuad (GlslCompiler.buildPassthroughShader ()) texture 0
-            deleteTexture texture
             restoreMainState st
         | Components4 _ ->
             invalidOp "Components4 requires a four-component transparency group"
@@ -2264,7 +2432,9 @@ void main() {
               Program = 0; LocPos = 0; LocMVP = 0; LocColor = 0; Vbo = 0
               Fbo = 0; ColorRb = 0; StencilRb = 0
               FboPool = createPool 1 1; ActiveFbo = 0; ActiveClips = []
-              TexCache = System.Collections.Generic.Dictionary<uint32[], int>() }
+              TexCache = System.Collections.Generic.Dictionary<uint32[], TexCacheEntry>()
+              FrameSerial = 0L; BgraUploadSupported = 0; ScratchBytes = null
+              ScratchTex = 0; ScratchTexW = 0; ScratchTexH = 0 }
         let mutable softFb = Framebuffer.create 1 1 Color.black
         let mutable orthoBase = ortho 1.0f 1.0f
 
@@ -2372,7 +2542,9 @@ void main() {
               Program = 0; LocPos = 0; LocMVP = 0; LocColor = 0; Vbo = 0
               Fbo = 0; ColorRb = 0; StencilRb = 0
               FboPool = createPool w h; ActiveFbo = 0; ActiveClips = []
-              TexCache = System.Collections.Generic.Dictionary<uint32[], int>() }
+              TexCache = System.Collections.Generic.Dictionary<uint32[], TexCacheEntry>()
+              FrameSerial = 0L; BgraUploadSupported = 0; ScratchBytes = null
+              ScratchTex = 0; ScratchTexW = 0; ScratchTexH = 0 }
         let mutable softFb = Framebuffer.create w h { R = 0uy; G = 0uy; B = 0uy; A = 0uy }
         let mutable orthoBase = ortho (float32 w) (float32 h)
         let mutable colorTex = 0
@@ -2478,12 +2650,12 @@ void main() {
             initialized <- true
 
         let getFlippedTexture () =
-            // Blit main FBO → flipped FBO with Y-flip (src top-to-bottom → dst bottom-to-top)
+            // Blit main FBO -> flipped FBO with Y-flip (src top-to-bottom -> dst bottom-to-top)
             Gl.glBindFramebuffer(Gl.GL_READ_FRAMEBUFFER, mainFbo)
             Gl.glBindFramebuffer(Gl.GL_DRAW_FRAMEBUFFER, flippedFbo)
             Gl.glBlitFramebuffer(0, 0, st.W, st.H, 0, st.H, st.W, 0, Gl.GL_COLOR_BUFFER_BIT, Gl.GL_NEAREST)
-            // Ensure blit completes before NVENC reads the texture via CUDA-GL interop
-            Gl.glFinish()
+            // Flush command queue without stalling the CPU via blocking glFinish
+            Gl.glFlush()
             Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, mainFbo)
             flippedTex
 
@@ -2509,24 +2681,31 @@ void main() {
 
         let readback () =
             Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, mainFbo)
-            Gl.glFinish()
-
+            // glReadPixels implicitly synchronizes prior GL commands; no redundant glFinish needed
             let fb = Framebuffer.create st.W st.H Color.black
-            let pixelBytes = Array.zeroCreate<byte> (st.W * st.H * 4)
+            let pixelBytes = ensureScratchBytes st (st.W * st.H * 4)
             let h = GCHandle.Alloc(pixelBytes, GCHandleType.Pinned)
             try Gl.glReadPixels(0, 0, st.W, st.H, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, h.AddrOfPinnedObject())
             finally h.Free()
 
-            // GL reads bottom-up; flip and merge with software fallback
+            // GL reads bottom-up; flip and merge with software fallback only when dirty
             let fpx = fb.Px.Span
-            let spx = softFb.Px.Span
-            for y = 0 to st.H - 1 do
-                let srcRow = (st.H - 1 - y) * st.W * 4
-                for x = 0 to st.W - 1 do
-                    let si = srcRow + x * 4
-                    let glPx = Pixel.pack pixelBytes.[si+2] pixelBytes.[si+1] pixelBytes.[si] pixelBytes.[si+3]
-                    let swPx = spx.[y * st.W + x]
-                    fpx.[y * st.W + x] <- Raster.blendPx swPx glPx
+            if softFbHasPixels then
+                let spx = softFb.Px.Span
+                for y = 0 to st.H - 1 do
+                    let srcRow = (st.H - 1 - y) * st.W * 4
+                    let dstRow = y * st.W
+                    for x = 0 to st.W - 1 do
+                        let si = srcRow + x * 4
+                        let glPx = Pixel.pack pixelBytes.[si+2] pixelBytes.[si+1] pixelBytes.[si] pixelBytes.[si+3]
+                        fpx.[dstRow + x] <- Raster.blendPx spx.[dstRow + x] glPx
+            else
+                for y = 0 to st.H - 1 do
+                    let srcRow = (st.H - 1 - y) * st.W * 4
+                    let dstRow = y * st.W
+                    for x = 0 to st.W - 1 do
+                        let si = srcRow + x * 4
+                        fpx.[dstRow + x] <- Pixel.pack pixelBytes.[si+2] pixelBytes.[si+1] pixelBytes.[si] pixelBytes.[si+3]
             fb
 
         let destroy () =
@@ -2554,14 +2733,16 @@ void main() {
 
         let backend =
             { Init = fun _w _h ->
-                // Context already initialized; just clear the software fallback and reset state
-                softFbHasPixels <- false
-                Raster.clearFb softFb { R = 0uy; G = 0uy; B = 0uy; A = 0uy }
+                // Context already initialized; clear software fallback only if previous frame touched it
+                if softFbHasPixels then
+                    Raster.clearFb softFb { R = 0uy; G = 0uy; B = 0uy; A = 0uy }
+                    softFbHasPixels <- false
                 // Ensure EGL context is current
                 Egl.eglMakeCurrent(st.Egl.Display, st.Egl.Surface, st.Egl.Surface, st.Egl.Context) |> ignore
-                // Flush texture cache so Wayland surface blits re-upload current pixel data
-                // (managedFbCache reuses the same arrays with new content each frame)
-                flushTexCache st
+                // Keep texture cache warm across frames! getOrUploadTexture validates content via
+                // O(1) sample fingerprint and updates mutated backing arrays in-place via glTexSubImage2D.
+                st.FrameSerial <- st.FrameSerial + 1L
+                evictStaleTexCache st 60L
                 // Bind main FBO and clear
                 Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, mainFbo)
                 st.ActiveClips <- []
@@ -2579,44 +2760,19 @@ void main() {
                 cmds |> List.iter (dispatch st orthoBase Matrix3x2.identity softFb)
 
               Finish = fun () ->
-                // Composite software fallback pixels onto the GL FBO before finishing.
-                // softFb is in screen coordinates (y=0 at top, BGRA packed uint32).
-                // GL FBO has origin at bottom-left, so we upload rows in reverse order.
+                // Composite software fallback pixels onto the GL FBO using persistent scratch texture
+                // and direct GL_BGRA row-flip upload (0 glGenTextures/glDeleteTextures, 0 per-pixel swizzle).
                 if softFbHasPixels then
-                    let spx = softFb.Px.Span
-                    // Convert BGRA→RGBA and flip Y for GL upload
-                    let w, h = softFb.W, softFb.H
-                    let bytes = Array.zeroCreate<byte> (w * h * 4)
-                    for y = 0 to h - 1 do
-                        let srcRow = y * w
-                        let dstRow = (h - 1 - y) * w * 4
-                        for x = 0 to w - 1 do
-                            let px = spx.[srcRow + x]
-                            let di = dstRow + x * 4
-                            bytes.[di] <- Pixel.r px
-                            bytes.[di+1] <- Pixel.g px
-                            bytes.[di+2] <- Pixel.b px
-                            bytes.[di+3] <- Pixel.a px
-                    let mutable tex = 0
-                    Gl.glGenTextures(1, &tex)
-                    Gl.glBindTexture(Gl.GL_TEXTURE_2D, tex)
-                    let pin = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-                    try Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_RGBA, w, h, 0, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, pin.AddrOfPinnedObject())
-                    finally pin.Free()
-                    Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MIN_FILTER, Gl.GL_NEAREST)
-                    Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MAG_FILTER, Gl.GL_NEAREST)
-                    Gl.glBindTexture(Gl.GL_TEXTURE_2D, 0)
-                    // Draw onto main FBO with alpha blending (premultiplied)
+                    let tex = uploadTopDownToScratchTex st softFb
                     Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, mainFbo)
-                    Gl.glViewport(0, 0, w, h)
+                    Gl.glViewport(0, 0, softFb.W, softFb.H)
                     let passthrough = GlslCompiler.buildPassthroughShader ()
                     drawFullscreenQuad passthrough tex 0
-                    Gl.glDeleteTextures(1, &tex)
                     restoreMainState st
 
-                // glFinish to ensure all commands complete, but do NOT tear down EGL
-                Gl.glFinish()
-                // Return empty framebuffer (use Readback for actual pixels)
+                // Non-blocking flush keeps GPU pipelined with Present / compositor scanout
+                Gl.glFlush()
+                // Return empty framebuffer (use Readback only when CPU pixels are explicitly needed)
                 Framebuffer.create 1 1 Color.black }
 
         { Backend = backend

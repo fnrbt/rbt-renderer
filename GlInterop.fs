@@ -104,6 +104,7 @@ module Gl =
     let GL_FLOAT              = 0x1406
     let GL_UNSIGNED_BYTE      = 0x1401
     let GL_RGBA               = 0x1908
+    let GL_BGRA_EXT           = 0x80E1
     let GL_VERTEX_SHADER      = 0x8B31
     let GL_FRAGMENT_SHADER    = 0x8B30
     let GL_COMPILE_STATUS     = 0x8B81
@@ -170,6 +171,7 @@ module Gl =
     [<DllImport(LibGLES)>] extern void glStencilMask(uint32 mask)
     [<DllImport(LibGLES)>] extern void glColorMask(bool r, bool g, bool b, bool a)
     [<DllImport(LibGLES)>] extern void glLineWidth(float32 w)
+    [<DllImport(LibGLES)>] extern void glFlush()
     [<DllImport(LibGLES)>] extern void glFinish()
     [<DllImport(LibGLES)>] extern void glReadPixels(int x, int y, int w, int h, int format, int typ, nativeint data)
     [<DllImport(LibGLES)>] extern void glDrawArrays(int mode, int first, int count)
