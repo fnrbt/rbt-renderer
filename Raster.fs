@@ -6004,6 +6004,1005 @@ module Raster =
         else diffLists prevM currM prevCmds currCmds
 #endif
 
+#if !RBT && !FABLE_COMPILER
+    // ========================================================================
+    // Phase 3: Direct flat 8B-aligned "DSL1" CmdBufView consumer.
+    // Executes flat SHM command buffers directly into Framebuffer with zero
+    // intermediate DrawOp list, ScrollNode tree, or Cmd list allocations.
+    // ========================================================================
+
+    [<Literal>]
+    let CmdBufMagic = 0x314C5344u
+    [<Literal>]
+    let CmdBufHeaderBytes = 128
+    [<Literal>]
+    let CmdBufInvalidOff = -1
+    [<Literal>]
+    let CmdBufFlagIsDamagePatch = 2
+    [<Literal>]
+    let CmdOpStaticGroupBegin = 60
+    [<Literal>]
+    let CmdOpScopeEnd = 61
+
+    [<Struct>]
+    type CmdBufHeader =
+        val OpCode: int
+        val Flags: int
+        val AuxCount: int
+        val ByteLen: int
+        new(opCode: int, flags: int, auxCount: int, byteLen: int) =
+            { OpCode = opCode; Flags = flags; AuxCount = auxCount; ByteLen = byteLen }
+
+    /// Validated zero-copy view over a "DSL1" command buffer slot.
+    type CmdBufView =
+        { Bytes: byte[]
+          SlotOffset: int
+          SlotLength: int
+          State: int
+          SlotGen: int64
+          FrameId: int64
+          BaseFrameId: int64
+          Flags: int
+          RootOpCount: int
+          ContentWidth: float
+          ContentHeight: float
+          ScrollbarWidth: float
+          Background: Color
+          TitleStrOff: int
+          DirtyRectAuxOff: int
+          CmdOff: int
+          CmdLen: int
+          StrOff: int
+          StrLen: int
+          PathOff: int
+          PathLen: int
+          GlyphOff: int
+          GlyphLen: int
+          AuxOff: int
+          AuxLen: int }
+
+    /// Host callbacks decoupling rbt-renderer from Browser.ImageHandles / FontCache / SvgPath cache.
+    type CmdBufHooks =
+        { ResolveImage: int -> int -> int -> Framebuffer
+          ParseSvgPath: string -> PathSeg list * (float * float * float * float) option
+          ResolveFont: int -> int -> float -> Text.FontData * (float * (int -> PathSeg list)) option
+          GetDefaultFont: unit -> Text.FontData }
+
+    let inline private cbvI32 (b: byte[]) (off: int) : int =
+        System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(System.ReadOnlySpan<byte>(b, off, 4))
+
+    let inline private cbvU32 (b: byte[]) (off: int) : uint32 =
+        System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(System.ReadOnlySpan<byte>(b, off, 4))
+
+    let inline private cbvI64 (b: byte[]) (off: int) : int64 =
+        System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(System.ReadOnlySpan<byte>(b, off, 8))
+
+    let inline private cbvF64 (b: byte[]) (off: int) : float =
+        System.Buffers.Binary.BinaryPrimitives.ReadDoubleLittleEndian(System.ReadOnlySpan<byte>(b, off, 8))
+
+    let inline private cbvColor (rgba: uint32) : Color =
+        Color.rgba (byte (rgba &&& 255u)) (byte ((rgba >>> 8) &&& 255u)) (byte ((rgba >>> 16) &&& 255u)) (byte ((rgba >>> 24) &&& 255u))
+
+    let inline private cbvApplyAlpha (opacity: float) (c: Color) : Color =
+        if opacity >= 1.0 then c
+        else Color.rgba c.R c.G c.B (byte (float c.A * opacity))
+
+    let private cbvValidSec (slotLen: int) (secOff: int) (secLen: int) =
+        secOff >= CmdBufHeaderBytes && secLen >= 0 && secOff <= slotLen - secLen && ((secOff &&& 7) = 0)
+
+    let tryCreateCmdBufView (bytes: byte[]) (offset: int) (length: int) : CmdBufView option =
+        if isNull bytes || offset < 0 || length < CmdBufHeaderBytes || offset > bytes.Length - length then None
+        elif cbvU32 bytes offset <> CmdBufMagic then None
+        else
+            let cmdOff = cbvI32 bytes (offset + 0x58)
+            let cmdLen = cbvI32 bytes (offset + 0x5C)
+            let strOff = cbvI32 bytes (offset + 0x60)
+            let strLen = cbvI32 bytes (offset + 0x64)
+            let pathOff = cbvI32 bytes (offset + 0x68)
+            let pathLen = cbvI32 bytes (offset + 0x6C)
+            let glyphOff = cbvI32 bytes (offset + 0x70)
+            let glyphLen = cbvI32 bytes (offset + 0x74)
+            let auxOff = cbvI32 bytes (offset + 0x78)
+            let auxLen = cbvI32 bytes (offset + 0x7C)
+            if not (cbvValidSec length cmdOff cmdLen
+                    && cbvValidSec length strOff strLen
+                    && cbvValidSec length pathOff pathLen
+                    && cbvValidSec length glyphOff glyphLen
+                    && cbvValidSec length auxOff auxLen) then None
+            else
+                Some {
+                    Bytes = bytes; SlotOffset = offset; SlotLength = length
+                    State = cbvI32 bytes (offset + 0x04)
+                    SlotGen = cbvI64 bytes (offset + 0x08)
+                    FrameId = cbvI64 bytes (offset + 0x10)
+                    BaseFrameId = cbvI64 bytes (offset + 0x18)
+                    Flags = cbvI32 bytes (offset + 0x20)
+                    RootOpCount = cbvI32 bytes (offset + 0x24)
+                    ContentWidth = cbvF64 bytes (offset + 0x28)
+                    ContentHeight = cbvF64 bytes (offset + 0x30)
+                    ScrollbarWidth = cbvF64 bytes (offset + 0x38)
+                    Background = cbvColor (cbvU32 bytes (offset + 0x40))
+                    TitleStrOff = cbvI32 bytes (offset + 0x50)
+                    DirtyRectAuxOff = cbvI32 bytes (offset + 0x54)
+                    CmdOff = cmdOff; CmdLen = cmdLen
+                    StrOff = strOff; StrLen = strLen
+                    PathOff = pathOff; PathLen = pathLen
+                    GlyphOff = glyphOff; GlyphLen = glyphLen
+                    AuxOff = auxOff; AuxLen = auxLen
+                }
+
+    let private cbvReadUtf16 (bytes: byte[]) (secBase: int) (secLen: int) (relOff: int) : string =
+        if relOff = CmdBufInvalidOff then ""
+        elif relOff < 0 || relOff > secLen - 4 || ((relOff &&& 3) <> 0) then failwith "Invalid CmdBufView string offset"
+        else
+            let absOff = secBase + relOff
+            let count = cbvI32 bytes absOff
+            if count < 0 || count > (secLen - relOff - 4) / 2 then failwith "Truncated CmdBufView string"
+            if count = 0 then ""
+            elif System.BitConverter.IsLittleEndian then
+                System.String(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, char>(System.ReadOnlySpan<byte>(bytes, absOff + 4, count * 2)))
+            else
+                let chars = Array.zeroCreate<char> count
+                for i = 0 to count - 1 do
+                    let idx = absOff + 4 + (i <<< 1)
+                    chars.[i] <- char (int bytes.[idx] ||| (int bytes.[idx + 1] <<< 8))
+                System.String(chars)
+
+    let cmdBufViewReadString (v: CmdBufView) (relOff: int) : string =
+        cbvReadUtf16 v.Bytes (v.SlotOffset + v.StrOff) v.StrLen relOff
+
+    let cmdBufViewReadPath (v: CmdBufView) (relOff: int) : string =
+        cbvReadUtf16 v.Bytes (v.SlotOffset + v.PathOff) v.PathLen relOff
+
+    let cmdBufViewReadTitle (v: CmdBufView) : string =
+        cmdBufViewReadString v v.TitleStrOff
+
+    let cmdBufViewReadDirtyRect (v: CmdBufView) : Rect option =
+        let relOff = v.DirtyRectAuxOff
+        if relOff = CmdBufInvalidOff then None
+        elif relOff < 0 || relOff > v.AuxLen - 32 || ((relOff &&& 7) <> 0) then failwith "Invalid CmdBufView dirty rect offset"
+        else
+            let p = v.SlotOffset + v.AuxOff + relOff
+            Some (rect (cbvF64 v.Bytes p) (cbvF64 v.Bytes (p + 8)) (cbvF64 v.Bytes (p + 16)) (cbvF64 v.Bytes (p + 24)))
+
+    let cmdBufViewReadHeader (v: CmdBufView) (cmdRelPos: int) : CmdBufHeader =
+        if cmdRelPos < 0 || cmdRelPos > v.CmdLen - 8 || ((cmdRelPos &&& 7) <> 0) then
+            failwith "Truncated CmdBufView command header"
+        let p = v.SlotOffset + v.CmdOff + cmdRelPos
+        let b = v.Bytes
+        let byteLen = cbvI32 b (p + 4)
+        if byteLen < 0 || byteLen > v.CmdLen - (cmdRelPos + 8) || ((byteLen &&& 7) <> 0) then
+            failwith "Invalid CmdBufView command byte length"
+        CmdBufHeader(int b.[p], int b.[p + 1], int b.[p + 2] ||| (int b.[p + 3] <<< 8), byteLen)
+
+    let private cbvGlyphSpans (v: CmdBufView) (glyphRelOff: int) : int * int * int =
+        if glyphRelOff < 0 || glyphRelOff > v.GlyphLen - 8 || ((glyphRelOff &&& 7) <> 0) then
+            failwith "Invalid CmdBufView glyph offset"
+        let gBase = v.SlotOffset + v.GlyphOff + glyphRelOff
+        let count = cbvI32 v.Bytes gBase
+        let idEnd = 8 + count * 2
+        let posStartRel = (idEnd + 7) &&& (~~~7)
+        if count < 0 || posStartRel + count * 16 > v.GlyphLen - glyphRelOff then
+            failwith "Truncated CmdBufView glyph entry"
+        count, gBase + 8, gBase + posStartRel
+
+    let cmdBufViewReadGlyphIds (v: CmdBufView) (glyphRelOff: int) : System.ReadOnlySpan<uint16> =
+        let count, idAbs, _ = cbvGlyphSpans v glyphRelOff
+        if count = 0 then System.ReadOnlySpan<uint16>.Empty
+        else System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint16>(System.ReadOnlySpan<byte>(v.Bytes, idAbs, count * 2))
+
+    let cmdBufViewReadGlyphPosXY (v: CmdBufView) (glyphRelOff: int) : System.ReadOnlySpan<float> =
+        let count, _, posAbs = cbvGlyphSpans v glyphRelOff
+        if count = 0 then System.ReadOnlySpan<float>.Empty
+        else System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(System.ReadOnlySpan<byte>(v.Bytes, posAbs, count * 16))
+
+    let private cbvAuxBase (v: CmdBufView) (auxRelOff: int) (byteLen: int) : int =
+        if byteLen = 0 then 0
+        elif auxRelOff < 0 || byteLen < 0 || auxRelOff > v.AuxLen - byteLen || ((auxRelOff &&& 7) <> 0) then
+            failwith "Invalid CmdBufView aux slice"
+        else v.SlotOffset + v.AuxOff + auxRelOff
+
+    let private cbvReadStops (opacity: float) (v: CmdBufView) (auxOff: int) (count: int) : GradientStop list =
+        if count <= 0 then []
+        else
+            let b = cbvAuxBase v auxOff (count * 16)
+            let mutable acc = []
+            for i = count - 1 downto 0 do
+                let p = b + i * 16
+                let off = cbvF64 v.Bytes p
+                let c = cbvApplyAlpha opacity (cbvColor (cbvU32 v.Bytes (p + 8)))
+                acc <- { Offset = off; StopColor = c } :: acc
+            acc
+
+    let private cbvReadFilters (v: CmdBufView) (auxOff: int) (count: int) : Filter list =
+        if count <= 0 then []
+        else
+            let b = cbvAuxBase v auxOff (count * 16)
+            let mutable acc = []
+            for i = count - 1 downto 0 do
+                let p = b + i * 16
+                let tag = int v.Bytes.[p]
+                let valF = cbvF64 v.Bytes (p + 8)
+                let f =
+                    match tag with
+                    | 0 -> Grayscale valF | 1 -> Sepia valF | 2 -> Brightness valF
+                    | 3 -> Contrast valF | 4 -> Saturate valF | 5 -> Invert valF
+                    | 6 -> OpacityFilter valF | 7 -> Blur (int valF) | 8 -> HueRotate valF
+                    | _ -> failwithf "Invalid CmdBufView filter tag %d" tag
+                acc <- f :: acc
+            acc
+
+    let private cbvReadDash (v: CmdBufView) (auxOff: int) (count: int) : float<px> list =
+        if count <= 0 then []
+        else
+            let b = cbvAuxBase v auxOff (count * 8)
+            let mutable acc = []
+            for i = count - 1 downto 0 do
+                acc <- (cbvF64 v.Bytes (b + i * 8)) * 1.0<px> :: acc
+            acc
+
+    let private cbvReadPoints (v: CmdBufView) (auxOff: int) (count: int) (close: bool) : PathSeg list =
+        if count <= 0 then []
+        else
+            let b = cbvAuxBase v auxOff (count * 16)
+            let mutable acc = if close then [ Close ] else []
+            for i = count - 1 downto 1 do
+                let p = b + i * 16
+                acc <- LineTo(vec2 (cbvF64 v.Bytes p) (cbvF64 v.Bytes (p + 8))) :: acc
+            MoveTo(vec2 (cbvF64 v.Bytes b) (cbvF64 v.Bytes (b + 8))) :: acc
+
+    let private cbvRectPath (x: float) (y: float) (w: float) (h: float) : PathSeg list =
+        [ MoveTo(vec2 x y); LineTo(vec2 (x + w) y); LineTo(vec2 (x + w) (y + h)); LineTo(vec2 x (y + h)); Close ]
+
+    let private cbvGradFillPath x y w h (radius: float option) : PathSeg list =
+        match radius with
+        | Some r when r > 0.0 -> roundedRectPath (rect x y w h) (r * 1.0<px>)
+        | _ -> cbvRectPath x y w h
+
+    let private cbvLinearEndpoints x y w h angle =
+        let radians = (angle - 90.0) * System.Math.PI / 180.0
+        let cssRad = angle * System.Math.PI / 180.0
+        let cx, cy = x + w / 2.0, y + h / 2.0
+        let halfLen = (abs (w * sin cssRad) + abs (h * cos cssRad)) / 2.0
+        vec2 (cx - halfLen * cos radians) (cy - halfLen * sin radians),
+        vec2 (cx + halfLen * cos radians) (cy + halfLen * sin radians)
+
+    let private cbvToBlendMode (mode: string) : BlendMode =
+        match mode with
+        | "normal" -> Normal | "multiply" -> Multiply | "screen" -> Screen | "overlay" -> Overlay
+        | "darken" -> Darken | "lighten" -> Lighten | "color-dodge" -> ColorDodge | "color-burn" -> ColorBurn
+        | "hard-light" -> HardLight | "soft-light" -> SoftLight | "difference" -> Difference | "exclusion" -> Exclusion
+        | "hue" -> Hue | "saturation" -> Saturation | "color" -> ColorMode | "luminosity" -> Luminosity
+        | _ ->
+            match mode.Trim().ToLowerInvariant() with
+            | "multiply" -> Multiply | "screen" -> Screen | "overlay" -> Overlay
+            | "darken" -> Darken | "lighten" -> Lighten | "color-dodge" -> ColorDodge | "color-burn" -> ColorBurn
+            | "hard-light" -> HardLight | "soft-light" -> SoftLight | "difference" -> Difference | "exclusion" -> Exclusion
+            | "hue" -> Hue | "saturation" -> Saturation | "color" -> ColorMode | "luminosity" -> Luminosity
+            | _ -> Normal
+
+    let private cbvLuminanceToAlpha : PixelPass =
+        fun w h src ->
+            let count = w * h
+            let dst = Array.zeroCreate<uint32> count
+            for i = 0 to count - 1 do
+                let p = src.[i]
+                if (p >>> 24) <> 0u then
+                    let r = float ((p >>> 16) &&& 0xFFu)
+                    let g = float ((p >>> 8) &&& 0xFFu)
+                    let b = float (p &&& 0xFFu)
+                    dst.[i] <- uint32 (min 255 (max 0 (int (System.Math.Round(0.2126 * r + 0.7152 * g + 0.0722 * b))))) <<< 24
+            dst
+
+    let private cbvStickyDelta
+        baseX baseY boxW boxH leftOpt rightOpt topOpt bottomOpt cbOpt portX portY portW portH sx sy =
+        let dx =
+            match leftOpt, rightOpt with
+            | Some l, _ ->
+                let desired = max 0.0 (portX + l - baseX + sx)
+                match cbOpt with Some (cbX, _, cbW, _) -> min desired (max 0.0 (cbX + cbW - baseX - boxW)) | None -> desired
+            | None, Some r ->
+                let desired = min 0.0 (portX + portW - r - boxW - baseX + sx)
+                match cbOpt with Some (cbX, _, _, _) -> max desired (min 0.0 (cbX - baseX)) | None -> desired
+            | None, None -> 0.0
+        let dy =
+            match topOpt, bottomOpt with
+            | Some t, _ ->
+                let desired = max 0.0 (portY + t - baseY + sy)
+                match cbOpt with Some (_, cbY, _, cbH) -> min desired (max 0.0 (cbY + cbH - baseY - boxH)) | None -> desired
+            | None, Some b -> min 0.0 (portY + portH - b - boxH - baseY + sy)
+            | None, None -> 0.0
+        if abs dx > 0.5 || abs dy > 0.5 then dx, dy else 0.0, 0.0
+
+    /// Flat-cursor blur padding query over a CmdBufView (O(1) skipping via ByteLen for non-blur ops).
+    let rec maxBlurPadCmdBuf (v: CmdBufView) (startPos: int) (endPos: int) : int =
+        let mutable pad = 0
+        let mutable pos = startPos
+        while pos < endPos do
+            let hdr = cmdBufViewReadHeader v pos
+            let p = pos + 8
+            let nextPos = p + hdr.ByteLen
+            let pPad =
+                match hdr.OpCode with
+                | 41 -> // DrawBoxShadow
+                    let blur = cbvF64 v.Bytes (v.SlotOffset + v.CmdOff + p + 48)
+                    let rBlur = if blur <= 0.0 then 0 else max 1 (int (blur * 0.5))
+                    rBlur * 3
+                | 42 -> // DrawTextShadow
+                    let blur = cbvF64 v.Bytes (v.SlotOffset + v.CmdOff + p + 32)
+                    let ox = cbvF64 v.Bytes (v.SlotOffset + v.CmdOff + p + 16)
+                    let oy = cbvF64 v.Bytes (v.SlotOffset + v.CmdOff + p + 24)
+                    int (ceil (max (abs ox) (abs oy))) + max 0 (int blur * 3)
+                | 43 -> // DrawTextShadowGlyphs
+                    let blur = cbvF64 v.Bytes (v.SlotOffset + v.CmdOff + p + 24)
+                    let ox = cbvF64 v.Bytes (v.SlotOffset + v.CmdOff + p + 8)
+                    let oy = cbvF64 v.Bytes (v.SlotOffset + v.CmdOff + p + 16)
+                    int (ceil (max (abs ox) (abs oy))) + max 0 (int blur * 3)
+                | 47 -> // SaveLayerWithFilters
+                    let auxOff = cbvI32 v.Bytes (v.SlotOffset + v.CmdOff + p + 32)
+                    let count = cbvI32 v.Bytes (v.SlotOffset + v.CmdOff + p + 36)
+                    let mutable fp = 0
+                    if count > 0 then
+                        let b = cbvAuxBase v auxOff (count * 16)
+                        for i = 0 to count - 1 do
+                            let fpOff = b + i * 16
+                            if int v.Bytes.[fpOff] = 7 then
+                                fp <- max fp (max 0 (int (cbvF64 v.Bytes (fpOff + 8)) * 3))
+                    fp
+                | 48 -> // SaveLayerWithBlur
+                    max 0 (int (cbvF64 v.Bytes (v.SlotOffset + v.CmdOff + p)) * 3)
+                | 54 | 56 -> maxBlurPadCmdBuf v (p + 8) nextPos
+                | 58 -> maxBlurPadCmdBuf v (p + 40) nextPos
+                | CmdOpStaticGroupBegin -> maxBlurPadCmdBuf v (p + 8) nextPos
+                | _ -> 0
+            if pPad > pad then pad <- pPad
+            pos <- nextPos
+        pad
+
+    /// Flat-cursor conservative scroll-blit eligibility & blur padding query over a CmdBufView.
+    /// Preserves the Wave 19A `hasArcTo` StrokePath guard.
+    let rec scrollBlurPadCmdBuf (v: CmdBufView) (startPos: int) (endPos: int) (parseSvgPath: string -> PathSeg list) : int voption =
+        let mutable pad = 0
+        let mutable ok = true
+        let mutable pos = startPos
+        while ok && pos < endPos do
+            let hdr = cmdBufViewReadHeader v pos
+            let p = pos + 8
+            let nextPos = p + hdr.ByteLen
+            let pBase = v.SlotOffset + v.CmdOff + p
+            let res =
+                match hdr.OpCode with
+                | 34 -> // StrokePath — preserve Wave 19A hasArcTo guard
+                    let pathOff = cbvI32 v.Bytes pBase
+                    if hasArcTo (parseSvgPath (cmdBufViewReadPath v pathOff)) then ValueNone else ValueSome 0
+                | 41 -> // DrawBoxShadow
+                    let blur = cbvF64 v.Bytes (pBase + 48)
+                    let rBlur = if blur <= 0.0 then 0 else max 1 (int (blur * 0.5))
+                    if rBlur > 10000 then ValueNone else ValueSome (rBlur * 3)
+                | 42 | 43 ->
+                    let ox, oy, blur =
+                        if hdr.OpCode = 42 then cbvF64 v.Bytes (pBase + 16), cbvF64 v.Bytes (pBase + 24), cbvF64 v.Bytes (pBase + 32)
+                        else cbvF64 v.Bytes (pBase + 8), cbvF64 v.Bytes (pBase + 16), cbvF64 v.Bytes (pBase + 24)
+                    let r = int blur
+                    let off = int (ceil (max (abs ox) (abs oy)))
+                    if r > 10000 || off > 100000 || off + max 0 r * 3 > 100000 then ValueNone
+                    else ValueSome (off + max 0 r * 3)
+                | 47 ->
+                    let auxOff = cbvI32 v.Bytes (pBase + 32)
+                    let count = cbvI32 v.Bytes (pBase + 36)
+                    let mutable fp = 0
+                    let mutable fOk = true
+                    if count > 0 then
+                        let b = cbvAuxBase v auxOff (count * 16)
+                        for i = 0 to count - 1 do
+                            let fpOff = b + i * 16
+                            if int v.Bytes.[fpOff] = 7 then
+                                let r = int (cbvF64 v.Bytes (fpOff + 8))
+                                let add = max 0 r * 3
+                                if r > 10000 || fp + add > 100000 then fOk <- false else fp <- fp + add
+                    if fOk then ValueSome fp else ValueNone
+                | 48 ->
+                    let r = int (cbvF64 v.Bytes pBase)
+                    if r > 10000 then ValueNone else ValueSome (max 0 r * 3)
+                | 54 | 58 -> ValueNone
+                | 56 | 57 -> ValueNone // luminance mask / backdrop filter disable scroll-blit
+                | CmdOpStaticGroupBegin -> scrollBlurPadCmdBuf v (p + 8) nextPos parseSvgPath
+                | _ -> ValueSome 0
+            match res with
+            | ValueNone -> ok <- false
+            | ValueSome rv -> if rv > pad then pad <- rv
+            pos <- nextPos
+        if ok then ValueSome pad else ValueNone
+
+    type private CbvState =
+        { mutable FillColor: Color
+          mutable StrokeColor: Color
+          mutable LineWidth: float
+          mutable StrokeCap: LineCap
+          mutable StrokeJoin: LineJoin
+          mutable DashArray: float<px> list
+          mutable DashOffset: float<px>
+          mutable Opacity: float
+          mutable FontSize: float }
+
+    let private cbvDefaultState () =
+        { FillColor = Color.black; StrokeColor = Color.black; LineWidth = 1.0
+          StrokeCap = Butt; StrokeJoin = Miter; DashArray = []; DashOffset = 0.0<px>
+          Opacity = 1.0; FontSize = 16.0 }
+
+    let private cbvCopyState (s: CbvState) =
+        { FillColor = s.FillColor; StrokeColor = s.StrokeColor; LineWidth = s.LineWidth
+          StrokeCap = s.StrokeCap; StrokeJoin = s.StrokeJoin; DashArray = s.DashArray
+          DashOffset = s.DashOffset; Opacity = s.Opacity; FontSize = s.FontSize }
+
+    type private CbvScope =
+        | CbvSaved of CbvState * Matrix3x2
+        | CbvScroll of prevMatrix: Matrix3x2
+        | CbvRectClip of targetFb: Framebuffer * savedMatrix: Matrix3x2 * savedState: CbvState * cx: int * cy: int * empty: bool
+        | CbvMaskClip of targetFb: Framebuffer * savedMatrix: Matrix3x2 * savedState: CbvState * contours: (float * float) list list * fillRule: FillRule * empty: bool
+        | CbvMaskLayer of targetFb: Framebuffer * maskFb: Framebuffer * savedMatrix: Matrix3x2 * savedState: CbvState
+        | CbvFilterLayer of targetFb: Framebuffer * filters: Filter list * savedMatrix: Matrix3x2
+        | CbvBlendLayer of targetFb: Framebuffer * mode: BlendMode * savedMatrix: Matrix3x2
+
+    /// Executes a flat "DSL1" CmdBufView range directly into `initialFb`.
+    /// Zero DrawOp list, zero ScrollNode tree, zero Cmd list allocations on the hot path.
+    let rec private dispatchCmdBufRange
+        (initialFb: Framebuffer)
+        (initialMatrix: Matrix3x2)
+        (aaSamples: int)
+        (scrollX: float)
+        (scrollY: float)
+        (zoom: float)
+        (v: CmdBufView)
+        (hooks: CmdBufHooks)
+        (startPos: int)
+        (endPos: int)
+        (depth: int) : unit =
+        if depth >= 128 then failwith "CmdBufView nesting limit exceeded"
+        let mutable fb = initialFb
+        let mutable m = initialMatrix
+        let mutable state = cbvDefaultState ()
+        let mutable scopes : CbvScope list = []
+        let mutable lastFontFace = -1
+        let mutable lastFontWeight = -1
+        let mutable lastFontSize = System.Double.NaN
+        let mutable lastFontData = Unchecked.defaultof<Text.FontData>
+        let mutable lastVarInfo : (float * (int -> PathSeg list)) option = None
+        let pathCache = Dictionary<int, PathSeg list * (float * float * float * float) option>()
+        let sx = max 0.0 scrollX
+        let sy = max 0.0 scrollY
+        let cmdBase = v.SlotOffset + v.CmdOff
+        let bytes = v.Bytes
+
+        let inline getPath (pathOff: int) =
+            let mutable cached = ([], None)
+            if pathCache.TryGetValue(pathOff, &cached) then cached
+            else
+                let entry = hooks.ParseSvgPath (cmdBufViewReadPath v pathOff)
+                pathCache.[pathOff] <- entry
+                entry
+
+        let inline lookupFont face weight size =
+            if face = lastFontFace && weight = lastFontWeight && size = lastFontSize then
+                lastFontData, lastVarInfo
+            else
+                let f, vi = hooks.ResolveFont face weight size
+                lastFontFace <- face
+                lastFontWeight <- weight
+                lastFontSize <- size
+                lastFontData <- f
+                lastVarInfo <- vi
+                f, vi
+
+        let inline strokeStyle () : StrokeStyle =
+            { Width = state.LineWidth * 1.0<px>
+              Cap = state.StrokeCap
+              Join = state.StrokeJoin
+              Paint = Solid (cbvApplyAlpha state.Opacity state.StrokeColor)
+              DashArray = state.DashArray
+              DashOffset = state.DashOffset
+              MiterLimit = 4.0 }
+
+        let inline isPureTranslate (mx: Matrix3x2) =
+            mx.M11 = 1.0 && mx.M12 = 0.0 && mx.M21 = 0.0 && mx.M22 = 1.0
+
+        let mutable pos = startPos
+        while pos < endPos do
+            let hdr = cmdBufViewReadHeader v pos
+            let p = pos + 8
+            let nextPos = p + hdr.ByteLen
+            let pBase = cmdBase + p
+            if nextPos > endPos then failwith "Truncated CmdBufView nested command"
+            match hdr.OpCode with
+            | 0 -> // Save
+                scopes <- CbvSaved (cbvCopyState state, m) :: scopes
+            | 1 | 16 | 50 -> // Restore / RestoreClip / RestoreLayer
+                let mutable unwinding = true
+                while unwinding do
+                    match scopes with
+                    | CbvScroll pm :: rest -> m <- pm; scopes <- rest
+                    | _ -> unwinding <- false
+                match scopes with
+                | CbvSaved (s, pm) :: rest ->
+                    state <- s; m <- pm; scopes <- rest
+                | CbvScroll pm :: rest ->
+                    m <- pm; scopes <- rest
+                | CbvRectClip (prevFb, pm, ps, cx, cy, empty) :: rest ->
+                    if not empty then restoreRegion prevFb cx cy fb
+                    fb <- prevFb; m <- pm; state <- ps; scopes <- rest
+                | CbvMaskClip (prevFb, pm, ps, contours, fillRule, empty) :: rest ->
+                    if not empty then
+                        binarySpans prevFb.W prevFb.H contours fillRule (fun row left right ->
+                            let sIdx = row * prevFb.W + left
+                            Framebuffer.blit fb sIdx prevFb sIdx (right - left + 1))
+                        releaseTempFb fb
+                    fb <- prevFb; m <- pm; state <- ps; scopes <- rest
+                | CbvMaskLayer (prevFb, maskFb, pm, ps) :: rest ->
+                    let tpx = fb.Pixels
+                    let mpx = maskFb.Pixels
+                    let fpx = prevFb.Pixels
+                    for i = 0 to prevFb.Px.Length - 1 do
+                        let sc = tpx.[i]
+                        if (sc >>> 24) <> 0u then
+                            let ma = Pixel.a mpx.[i]
+                            if ma = 255uy then fpx.[i] <- blendPx sc fpx.[i]
+                            elif ma > 0uy then
+                                let sc' = applyOpacity sc (float ma / 255.0)
+                                if (sc' >>> 24) <> 0u then fpx.[i] <- blendPx sc' fpx.[i]
+                    releaseTempFb fb
+                    releaseTempFb maskFb
+                    fb <- prevFb; m <- pm; state <- ps; scopes <- rest
+                | CbvFilterLayer (prevFb, filters, pm) :: rest ->
+                    compositeFilteredLayer prevFb filters fb
+                    releaseTempFb fb
+                    fb <- prevFb; m <- pm; scopes <- rest
+                | CbvBlendLayer (prevFb, mode, pm) :: rest ->
+                    let tpx = fb.Pixels
+                    let fpx = prevFb.Pixels
+                    for i = 0 to prevFb.Px.Length - 1 do
+                        let sc = tpx.[i]
+                        if Pixel.a sc > 0uy then fpx.[i] <- blendWithMode mode sc fpx.[i]
+                    releaseTempFb fb
+                    fb <- prevFb; m <- pm; scopes <- rest
+                | [] -> ()
+            | 2 -> // Translate
+                m <- Matrix3x2.multiply (Matrix3x2.translate (cbvF64 bytes pBase) (cbvF64 bytes (pBase + 8))) m
+            | 3 -> // Rotate
+                m <- Matrix3x2.multiply (Matrix3x2.rotate (cbvF64 bytes pBase * System.Math.PI / 180.0)) m
+            | 4 -> // Scale
+                m <- Matrix3x2.multiply (Matrix3x2.scale (cbvF64 bytes pBase) (cbvF64 bytes (pBase + 8))) m
+            | 5 -> // Skew
+                let tx = System.Math.Tan(cbvF64 bytes pBase * System.Math.PI / 180.0)
+                let ty = System.Math.Tan(cbvF64 bytes (pBase + 8) * System.Math.PI / 180.0)
+                m <- Matrix3x2.multiply { M11 = 1.0; M12 = ty; M21 = tx; M22 = 1.0; DX = 0.0; DY = 0.0 } m
+            | 6 -> // ConcatMatrix
+                let cm = { M11 = cbvF64 bytes pBase; M12 = cbvF64 bytes (pBase + 8); M21 = cbvF64 bytes (pBase + 16)
+                           M22 = cbvF64 bytes (pBase + 24); DX = cbvF64 bytes (pBase + 32); DY = cbvF64 bytes (pBase + 40) }
+                m <- Matrix3x2.multiply cm m
+            | 7 -> state.FillColor <- cbvColor (cbvU32 bytes pBase)
+            | 8 -> state.StrokeColor <- cbvColor (cbvU32 bytes pBase)
+            | 9 -> state.LineWidth <- cbvF64 bytes pBase
+            | 10 ->
+                let cap = cmdBufViewReadString v (cbvI32 bytes pBase)
+                state.StrokeCap <- match cap with "round" -> Round | "square" -> Square | _ -> Butt
+            | 11 ->
+                let join = cmdBufViewReadString v (cbvI32 bytes pBase)
+                state.StrokeJoin <- match join with "round" -> RoundJoin | "bevel" -> Bevel | _ -> Miter
+            | 12 ->
+                state.DashOffset <- (cbvF64 bytes pBase) * 1.0<px>
+                state.DashArray <- cbvReadDash v (cbvI32 bytes (pBase + 8)) (cbvI32 bytes (pBase + 12))
+            | 13 ->
+                state.Opacity <- state.Opacity * max 0.0 (min 1.0 (cbvF64 bytes pBase))
+            | 14 -> // SaveClip (fast axis-aligned rect path, zero PathSeg alloc)
+                let x, y, w, h = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                if w <= 0.0 || h <= 0.0 then
+                    scopes <- CbvRectClip (fb, m, cbvCopyState state, 0, 0, true) :: scopes
+                elif isPureTranslate m then
+                    let cx = int (floor (x + m.DX))
+                    let cy = int (floor (y + m.DY))
+                    let cw = int (ceil (x + w + m.DX)) - cx
+                    let ch = int (ceil (y + h + m.DY)) - cy
+                    let cx' = max 0 cx
+                    let cy' = max 0 cy
+                    let cw' = max 0 (min fb.W (cx + cw) - cx')
+                    let ch' = max 0 (min fb.H (cy + ch) - cy')
+                    if cw' > 0 && ch' > 0 then
+                        let tmp = copyRegion fb cx' cy' cw' ch'
+                        let prevFb, prevM = fb, m
+                        fb <- tmp
+                        m <- { m with DX = m.DX - float cx'; DY = m.DY - float cy' }
+                        scopes <- CbvRectClip (prevFb, prevM, cbvCopyState state, cx', cy', false) :: scopes
+                    else
+                        scopes <- CbvRectClip (fb, m, cbvCopyState state, 0, 0, true) :: scopes
+                else
+                    let segs' = cbvRectPath x y w h |> List.map (transformPathSeg m)
+                    let contours = flattenPath segs'
+                    let tmp = copyRegion fb 0 0 fb.W fb.H
+                    let prevFb = fb
+                    fb <- tmp
+                    scopes <- CbvMaskClip (prevFb, m, cbvCopyState state, contours, NonZero, false) :: scopes
+            | 15 -> // SaveClipPath
+                let segs, bounds = getPath (cbvI32 bytes pBase)
+                if bounds.IsNone then
+                    scopes <- CbvRectClip (fb, m, cbvCopyState state, 0, 0, true) :: scopes
+                else
+                    let segs' = if m = Matrix3x2.identity then segs else segs |> List.map (transformPathSeg m)
+                    let contours = flattenPath segs'
+                    let tmp = copyRegion fb 0 0 fb.W fb.H
+                    let prevFb = fb
+                    fb <- tmp
+                    scopes <- CbvMaskClip (prevFb, m, cbvCopyState state, contours, NonZero, false) :: scopes
+            | 17 -> // FillRect (direct zero-Cmd fast path)
+                let x, y, w, h = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                let c = cbvApplyAlpha state.Opacity state.FillColor
+                if c.A > 0uy && w > 0.0 && h > 0.0 then
+                    if isPureTranslate m then fillRect fb (rect (x + m.DX) (y + m.DY) w h) c
+                    else dispatchWithTransformAA fb m aaSamples (FillRect (rect x y w h, c))
+            | 18 -> // StrokeRect
+                let x, y, w, h = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                dispatchWithTransformAA fb m aaSamples (StrokeRect (rect x y w h, cbvApplyAlpha state.Opacity state.StrokeColor, state.LineWidth * 1.0<px>))
+            | 19 -> // FillRoundRect (direct zero-Cmd fast path)
+                let x, y, w, h, r = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24), cbvF64 bytes (pBase + 32)
+                let c = cbvApplyAlpha state.Opacity state.FillColor
+                if c.A > 0uy && w > 0.0 && h > 0.0 then
+                    if isPureTranslate m then fillRoundedRectFast fb (x + m.DX) (y + m.DY) w h r c
+                    else dispatchWithTransformAA fb m aaSamples (FillRoundedRect (rect x y w h, r * 1.0<px>, c))
+            | 20 -> // FillRoundRectPerCorner (direct zero-Cmd fast path)
+                let x, y, w, h = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                let tl, tr, br, bl = cbvF64 bytes (pBase + 32), cbvF64 bytes (pBase + 40), cbvF64 bytes (pBase + 48), cbvF64 bytes (pBase + 56)
+                let c = cbvApplyAlpha state.Opacity state.FillColor
+                if c.A > 0uy && w > 0.0 && h > 0.0 then
+                    if isPureTranslate m then fillRoundedRect4Fast fb (x + m.DX) (y + m.DY) w h tl tr br bl c
+                    else dispatchWithTransformAA fb m aaSamples (FillRoundedRect4 (rect x y w h, tl * 1.0<px>, tr * 1.0<px>, br * 1.0<px>, bl * 1.0<px>, c))
+            | 21 -> // StrokeRoundRect
+                let x, y, w, h, r = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24), cbvF64 bytes (pBase + 32)
+                dispatchWithTransformAA fb m aaSamples (StrokeRoundedRect (rect x y w h, r * 1.0<px>, strokeStyle ()))
+            | 22 -> // DrawLine
+                let x1, y1, x2, y2 = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                let c = cbvApplyAlpha state.Opacity state.StrokeColor
+                match hdr.Flags &&& 7 with
+                | 0 -> dispatchWithTransformAA fb m aaSamples (Line (vec2 x1 y1, vec2 x2 y2, c, state.LineWidth * 1.0<px>))
+                | 1 ->
+                    let st = { strokeStyle () with DashArray = [ 10.0<px>; 5.0<px> ]; MiterLimit = 10.0 }
+                    dispatchWithTransformAA fb m aaSamples (StrokePath ([MoveTo(vec2 x1 y1); LineTo(vec2 x2 y2)], st))
+                | 2 ->
+                    let st = { strokeStyle () with DashArray = [ 2.0<px>; 3.0<px> ]; MiterLimit = 10.0 }
+                    dispatchWithTransformAA fb m aaSamples (StrokePath ([MoveTo(vec2 x1 y1); LineTo(vec2 x2 y2)], st))
+                | 3 ->
+                    let gap = state.LineWidth
+                    dispatchWithTransformAA fb m aaSamples (Line (vec2 x1 y1, vec2 x2 y2, c, state.LineWidth * 1.0<px>))
+                    if abs (y2 - y1) < 0.1 then dispatchWithTransformAA fb m aaSamples (Line (vec2 x1 (y1 + gap), vec2 x2 (y2 + gap), c, state.LineWidth * 1.0<px>))
+                    else dispatchWithTransformAA fb m aaSamples (Line (vec2 (x1 + gap) y1, vec2 (x2 + gap) y2, c, state.LineWidth * 1.0<px>))
+                | _ ->
+                    let segs = [
+                        yield MoveTo(vec2 x1 y1)
+                        let mutable xPos = x1
+                        let mutable up = true
+                        while xPos < x2 do
+                            let nextX = min (xPos + 3.0) x2
+                            yield QuadTo(vec2 (xPos + 1.5) (y1 + (if up then -2.0 else 2.0)), vec2 nextX y1)
+                            xPos <- nextX; up <- not up ]
+                    dispatchWithTransformAA fb m aaSamples (StrokePath (segs, strokeStyle ()))
+            | 23 -> // FillCircle
+                dispatchWithTransformAA fb m aaSamples (FillCircle (vec2 (cbvF64 bytes pBase) (cbvF64 bytes (pBase + 8)), (cbvF64 bytes (pBase + 16)) * 1.0<px>, cbvApplyAlpha state.Opacity state.FillColor))
+            | 24 -> // StrokeCircle
+                let r = cbvF64 bytes (pBase + 16)
+                dispatchWithTransformAA fb m aaSamples (StrokePath (ellipsePath (cbvF64 bytes pBase) (cbvF64 bytes (pBase + 8)) r r, strokeStyle ()))
+            | 25 -> // FillEllipse
+                dispatchWithTransformAA fb m aaSamples (FillPath (ellipsePath (cbvF64 bytes pBase) (cbvF64 bytes (pBase + 8)) (cbvF64 bytes (pBase + 16)) (cbvF64 bytes (pBase + 24)), Solid (cbvApplyAlpha state.Opacity state.FillColor), EvenOdd))
+            | 26 -> // StrokeEllipse
+                dispatchWithTransformAA fb m aaSamples (StrokePath (ellipsePath (cbvF64 bytes pBase) (cbvF64 bytes (pBase + 8)) (cbvF64 bytes (pBase + 16)) (cbvF64 bytes (pBase + 24)), strokeStyle ()))
+            | 27 -> dispatchWithTransformAA fb m aaSamples (FillPath (cbvReadPoints v (cbvI32 bytes pBase) (cbvI32 bytes (pBase + 4)) true, Solid (cbvApplyAlpha state.Opacity state.FillColor), NonZero))
+            | 28 -> dispatchWithTransformAA fb m aaSamples (StrokePath (cbvReadPoints v (cbvI32 bytes pBase) (cbvI32 bytes (pBase + 4)) true, strokeStyle ()))
+            | 29 -> dispatchWithTransformAA fb m aaSamples (StrokePath (cbvReadPoints v (cbvI32 bytes pBase) (cbvI32 bytes (pBase + 4)) false, strokeStyle ()))
+            | 30 -> // FillPath
+                let segs, _ = getPath (cbvI32 bytes pBase)
+                let rule = if (hdr.Flags &&& 1) = 0 then NonZero else EvenOdd
+                dispatchWithTransformAA fb m aaSamples (FillPath (segs, Solid (cbvApplyAlpha state.Opacity state.FillColor), rule))
+            | 31 -> // FillPathWithLinearGradient
+                let segs, _ = getPath (cbvI32 bytes (pBase + 32))
+                let rule = if (hdr.Flags &&& 1) = 0 then NonZero else EvenOdd
+                let spread = if (hdr.Flags &&& 2) <> 0 then Repeat else Pad
+                let stops = cbvReadStops state.Opacity v (cbvI32 bytes (pBase + 36)) (cbvI32 bytes (pBase + 40))
+                dispatchWithTransformAA fb m aaSamples (FillPath (segs, LinearGradient (vec2 (cbvF64 bytes pBase) (cbvF64 bytes (pBase + 8)), vec2 (cbvF64 bytes (pBase + 16)) (cbvF64 bytes (pBase + 24)), stops, spread), rule))
+            | 32 -> // FillPathWithRadialGradient
+                let segs, _ = getPath (cbvI32 bytes (pBase + 40))
+                let rule = if (hdr.Flags &&& 1) = 0 then NonZero else EvenOdd
+                let spread = if (hdr.Flags &&& 2) <> 0 then Repeat else Pad
+                let stops = cbvReadStops state.Opacity v (cbvI32 bytes (pBase + 44)) (cbvI32 bytes (pBase + 48))
+                dispatchWithTransformAA fb m aaSamples (FillPath (segs, FocalRadialGradient (vec2 (cbvF64 bytes pBase) (cbvF64 bytes (pBase + 8)), (cbvF64 bytes (pBase + 16)) * 1.0<px>, vec2 (cbvF64 bytes (pBase + 24)) (cbvF64 bytes (pBase + 32)), stops, spread), rule))
+            | 33 -> // FillPathWithConicGradient
+                let segs, _ = getPath (cbvI32 bytes (pBase + 24))
+                let rule = if (hdr.Flags &&& 1) = 0 then NonZero else EvenOdd
+                let spread = if (hdr.Flags &&& 2) <> 0 then Repeat else Pad
+                let stops = cbvReadStops state.Opacity v (cbvI32 bytes (pBase + 28)) (cbvI32 bytes (pBase + 32))
+                dispatchWithTransformAA fb m aaSamples (FillPath (segs, ConicGradient (vec2 (cbvF64 bytes (pBase + 8)) (cbvF64 bytes (pBase + 16)), (cbvF64 bytes pBase - 90.0) * System.Math.PI / 180.0, stops, spread), rule))
+            | 34 -> // StrokePath
+                let segs, _ = getPath (cbvI32 bytes pBase)
+                dispatchWithTransformAA fb m aaSamples (StrokePath (segs, strokeStyle ()))
+            | 35 -> // FillText
+                let text = cmdBufViewReadString v (cbvI32 bytes (pBase + 16))
+                let runs = Text.layout (hooks.GetDefaultFont ()) state.FontSize text
+                drawGlyphs fb m aaSamples (vec2 (cbvF64 bytes pBase) (cbvF64 bytes (pBase + 8))) runs (Solid (cbvApplyAlpha state.Opacity state.FillColor))
+            | 36 -> // DrawGlyphs (direct ReadOnlySpan read + direct drawGlyphs call)
+                let fontSize = cbvF64 bytes pBase
+                let gOff = cbvI32 bytes (pBase + 8)
+                let face = cbvI32 bytes (pBase + 12)
+                let weight = cbvI32 bytes (pBase + 16)
+                let color = cbvApplyAlpha state.Opacity state.FillColor
+                let font, varInfo = lookupFont face weight fontSize
+                let idsSpan = cmdBufViewReadGlyphIds v gOff
+                let posSpan = cmdBufViewReadGlyphPosXY v gOff
+                let count = idsSpan.Length
+                match varInfo with
+                | Some (upem, outline) when count > 0 ->
+                    let scale = fontSize / upem
+                    let segs = ResizeArray<PathSeg>()
+                    for i = 0 to count - 1 do
+                        let gx, gy = posSpan.[i * 2], posSpan.[i * 2 + 1]
+                        for seg in outline (int idsSpan.[i]) do
+                            segs.Add(Text.translatePathSeg gx gy scale seg)
+                    dispatchWithTransformAA fb m aaSamples (FillPath (Seq.toList segs, Solid color, NonZero))
+                | _ when count > 0 ->
+                    let snapY = fontSize >= 4.0 && fontSize <= 48.0 && isPureTranslate m
+                    let glyphs = Array.zeroCreate<Text.PositionedGlyph> count
+                    for i = 0 to count - 1 do
+                        let gx = posSpan.[i * 2]
+                        let gy = posSpan.[i * 2 + 1]
+                        let y = if snapY then System.Math.Round(gy + m.DY, System.MidpointRounding.AwayFromZero) - m.DY else gy
+                        glyphs.[i] <- { GlyphId = int idsSpan.[i]; X = gx; Y = y; XAdv = 0.0 }
+                    let run : Text.GlyphRun = { Font = font; FontSize = fontSize; Glyphs = glyphs; Direction = Rbt.Shaper.Shaper.LeftToRight }
+                    drawGlyphs fb m aaSamples (vec2 0.0 0.0) [run] (Solid color)
+                | _ -> ()
+            | 37 -> // SetFont
+                state.FontSize <- cbvF64 bytes pBase
+            | 38 | 39 -> // DrawImage / DrawImageNearest
+                if state.Opacity > 0.0 then
+                    let x, y, w, h = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                    let iw, ih, handle = cbvI32 bytes (pBase + 32), cbvI32 bytes (pBase + 36), cbvI32 bytes (pBase + 40)
+                    let srcFb = hooks.ResolveImage handle iw ih
+                    let imgCmd = DrawImage (srcFb, rect 0.0 0.0 (float iw) (float ih), rect x y w h, hdr.OpCode = 38)
+                    if state.Opacity < 1.0 then dispatchWithTransformAA fb m aaSamples (Filtered ([ OpacityFilter state.Opacity ], [ imgCmd ]))
+                    else dispatchWithTransformAA fb m aaSamples imgCmd
+            | 40 -> // DrawImageRegion
+                if state.Opacity > 0.0 then
+                    let dx, dy, dw, dh = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                    let sxR, syR, swR, shR = cbvF64 bytes (pBase + 32), cbvF64 bytes (pBase + 40), cbvF64 bytes (pBase + 48), cbvF64 bytes (pBase + 56)
+                    let iw, ih, handle = cbvI32 bytes (pBase + 64), cbvI32 bytes (pBase + 68), cbvI32 bytes (pBase + 72)
+                    let srcFb = hooks.ResolveImage handle iw ih
+                    let imgCmd = DrawImage (srcFb, rect sxR syR swR shR, rect dx dy dw dh, true)
+                    if state.Opacity < 1.0 then dispatchWithTransformAA fb m aaSamples (Filtered ([ OpacityFilter state.Opacity ], [ imgCmd ]))
+                    else dispatchWithTransformAA fb m aaSamples imgCmd
+            | 41 -> // DrawBoxShadow
+                let x, y, w, h = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                let ox, oy, blur, spread = cbvF64 bytes (pBase + 32), cbvF64 bytes (pBase + 40), cbvF64 bytes (pBase + 48), cbvF64 bytes (pBase + 56)
+                let inset = (hdr.Flags &&& 1) <> 0
+                let radius = if (hdr.Flags &&& 2) <> 0 then Some (cbvF64 bytes (pBase + 64)) else None
+                let c = cbvApplyAlpha state.Opacity (cbvColor (cbvU32 bytes (pBase + 72)))
+                let rBlur = if blur <= 0.0 then 0 else max 1 (int (blur * 0.5))
+                if not inset && w > 0.0 && h > 0.0 then
+                    let clampR r bw bh = max 0.0 (min r (min bw bh / 2.0))
+                    let pad = abs ox + abs oy + float rBlur * 3.0 + max 0.0 spread + 8.0
+                    let outer = cbvRectPath (x - pad) (y - pad) (w + 2.0 * pad) (h + 2.0 * pad)
+                    let inner = cbvGradFillPath x y w h (radius |> Option.map (fun r -> clampR r w h))
+                    let sh = BoxShadow (rect x y w h, ox, oy, rBlur, spread * 1.0<px>, c, false, radius |> Option.map (fun r -> r * 1.0<px>))
+                    dispatchWithTransformAA fb m aaSamples (Clip (outer @ inner, EvenOdd, [ sh ]))
+                else
+                    dispatchWithTransformAA fb m aaSamples (BoxShadow (rect x y w h, ox, oy, rBlur, spread * 1.0<px>, c, inset, radius |> Option.map (fun r -> r * 1.0<px>)))
+            | 42 -> // DrawTextShadow
+                let text = cmdBufViewReadString v (cbvI32 bytes (pBase + 40))
+                let c = cbvApplyAlpha state.Opacity (cbvColor (cbvU32 bytes (pBase + 44)))
+                let runs = Text.layout (hooks.GetDefaultFont ()) state.FontSize text
+                dispatchWithTransformAA fb m aaSamples (Filtered ([ DropShadow (cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24), int (cbvF64 bytes (pBase + 32)), c) ], [ DrawGlyphs (vec2 (cbvF64 bytes pBase) (cbvF64 bytes (pBase + 8)), runs, Solid c) ]))
+            | 43 -> // DrawTextShadowGlyphs
+                let fontSize = cbvF64 bytes pBase
+                let ox, oy, blur = cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                let gOff = cbvI32 bytes (pBase + 32)
+                let face, weight = cbvI32 bytes (pBase + 36), cbvI32 bytes (pBase + 40)
+                let c = cbvApplyAlpha state.Opacity (cbvColor (cbvU32 bytes (pBase + 44)))
+                let font, varInfo = lookupFont face weight fontSize
+                let idsSpan = cmdBufViewReadGlyphIds v gOff
+                let posSpan = cmdBufViewReadGlyphPosXY v gOff
+                let count = idsSpan.Length
+                match varInfo with
+                | Some (upem, outline) when count > 0 ->
+                    let scale = fontSize / upem
+                    let segs = ResizeArray<PathSeg>()
+                    for i = 0 to count - 1 do
+                        let gx, gy = posSpan.[i * 2], posSpan.[i * 2 + 1]
+                        for seg in outline (int idsSpan.[i]) do
+                            segs.Add(Text.translatePathSeg gx gy scale seg)
+                    dispatchWithTransformAA fb m aaSamples (Filtered ([ DropShadow (ox, oy, int blur, c) ], [ FillPath (Seq.toList segs, Solid c, NonZero) ]))
+                | _ when count > 0 ->
+                    let glyphs = Array.zeroCreate<Text.PositionedGlyph> count
+                    for i = 0 to count - 1 do
+                        glyphs.[i] <- { GlyphId = int idsSpan.[i]; X = posSpan.[i * 2]; Y = posSpan.[i * 2 + 1]; XAdv = 0.0 }
+                    let run : Text.GlyphRun = { Font = font; FontSize = fontSize; Glyphs = glyphs; Direction = Rbt.Shaper.Shaper.LeftToRight }
+                    dispatchWithTransformAA fb m aaSamples (Filtered ([ DropShadow (ox, oy, int blur, c) ], [ DrawGlyphs (vec2 0.0 0.0, [run], Solid c) ]))
+                | _ -> ()
+            | 44 -> // FillLinearGradient
+                let x, y, w, h, angle = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24), cbvF64 bytes (pBase + 32)
+                let radius = if (hdr.Flags &&& 1) <> 0 then Some (cbvF64 bytes (pBase + 40)) else None
+                let spread = if (hdr.Flags &&& 2) <> 0 then Repeat else Pad
+                let stops = cbvReadStops state.Opacity v (cbvI32 bytes (pBase + 48)) (cbvI32 bytes (pBase + 52))
+                let p0, p1 = cbvLinearEndpoints x y w h angle
+                dispatchWithTransformAA fb m aaSamples (FillPath (cbvGradFillPath x y w h radius, LinearGradient (p0, p1, stops, spread), NonZero))
+            | 45 -> // FillRadialGradient
+                let x, y, w, h = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                let cx, cy, rx = cbvF64 bytes (pBase + 32), cbvF64 bytes (pBase + 40), cbvF64 bytes (pBase + 48)
+                let radius = if (hdr.Flags &&& 1) <> 0 then Some (cbvF64 bytes (pBase + 64)) else None
+                let spread = if (hdr.Flags &&& 2) <> 0 then Repeat else Pad
+                let stops = cbvReadStops state.Opacity v (cbvI32 bytes (pBase + 72)) (cbvI32 bytes (pBase + 76))
+                dispatchWithTransformAA fb m aaSamples (FillPath (cbvGradFillPath x y w h radius, RadialGradient (vec2 cx cy, (max 0.0 rx) * 1.0<px>, stops, spread), NonZero))
+            | 46 -> // FillConicGradient
+                let x, y, w, h = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                let angle, atX, atY = cbvF64 bytes (pBase + 32), cbvF64 bytes (pBase + 40), cbvF64 bytes (pBase + 48)
+                let radius = if (hdr.Flags &&& 1) <> 0 then Some (cbvF64 bytes (pBase + 56)) else None
+                let stops = cbvReadStops state.Opacity v (cbvI32 bytes (pBase + 64)) (cbvI32 bytes (pBase + 68))
+                dispatchWithTransformAA fb m aaSamples (FillPath (cbvGradFillPath x y w h radius, ConicGradient (vec2 (x + w * atX / 100.0) (y + h * atY / 100.0), (angle - 90.0) * System.Math.PI / 180.0, stops, Pad), NonZero))
+            | 47 -> // SaveLayerWithFilters
+                let filters = cbvReadFilters v (cbvI32 bytes (pBase + 32)) (cbvI32 bytes (pBase + 36))
+                let tmp = getTempFb fb.W fb.H
+                scopes <- CbvFilterLayer (fb, filters, m) :: scopes
+                fb <- tmp
+            | 48 -> // SaveLayerWithBlur
+                let filters = [ Blur (int (cbvF64 bytes pBase)) ]
+                let tmp = getTempFb fb.W fb.H
+                scopes <- CbvFilterLayer (fb, filters, m) :: scopes
+                fb <- tmp
+            | 49 -> // FillPathWithPattern
+                let pwF, phF = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8)
+                let segs, _ = getPath (cbvI32 bytes (pBase + 16))
+                let pw, ph = max 1 (int (System.Math.Round pwF)), max 1 (int (System.Math.Round phF))
+                let patFb = rentFb true pw ph
+                dispatchCmdBufRange patFb Matrix3x2.identity aaSamples 0.0 0.0 zoom v hooks (p + 24) nextPos (depth + 1)
+                let sxP = if float pw > 0.0 then pwF / float pw else 1.0
+                let syP = if float ph > 0.0 then phF / float ph else 1.0
+                let patM = if abs (sxP - 1.0) > 1e-4 || abs (syP - 1.0) > 1e-4 then Matrix3x2.scale sxP syP else Matrix3x2.identity
+                dispatchWithTransformAA fb m aaSamples (FillPath (segs, TilingPaint (patFb, patM, Repeat, Repeat), if (hdr.Flags &&& 1) = 0 then NonZero else EvenOdd))
+                releaseTempFb patFb
+            | 51 -> // SaveClipPathUnion
+                let auxOff = cbvI32 bytes pBase
+                let count = cbvI32 bytes (pBase + 4)
+                let maskFb = getTempFb fb.W fb.H
+                if count > 0 then
+                    let b = cbvAuxBase v auxOff (count * 56)
+                    for i = 0 to count - 1 do
+                        let fp = b + i * 56
+                        let segs, _ = getPath (cbvI32 bytes fp)
+                        let rule = if (cbvI32 bytes (fp + 4) &&& 1) = 0 then NonZero else EvenOdd
+                        let fm = { M11 = cbvF64 bytes (fp + 8); M12 = cbvF64 bytes (fp + 16); M21 = cbvF64 bytes (fp + 24)
+                                   M22 = cbvF64 bytes (fp + 32); DX = cbvF64 bytes (fp + 40); DY = cbvF64 bytes (fp + 48) }
+                        dispatchWithTransformAA maskFb (Matrix3x2.multiply fm m) aaSamples (FillPath (segs, Solid Color.white, rule))
+                let tmp = getTempFb fb.W fb.H
+                scopes <- CbvMaskLayer (fb, maskFb, m, cbvCopyState state) :: scopes
+                fb <- tmp
+            | 52 -> // TranslateViewportFixed
+                scopes <- CbvScroll m :: scopes
+                if sx <> 0.0 || sy <> 0.0 then m <- Matrix3x2.multiply (Matrix3x2.translate sx sy) m
+            | 53 -> // TranslateViewportSticky
+                let f = hdr.Flags
+                let baseX, baseY, boxW, boxH = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                let lOpt = if (f &&& 1) <> 0 then Some (cbvF64 bytes (pBase + 32)) else None
+                let rOpt = if (f &&& 2) <> 0 then Some (cbvF64 bytes (pBase + 40)) else None
+                let tOpt = if (f &&& 4) <> 0 then Some (cbvF64 bytes (pBase + 48)) else None
+                let bOpt = if (f &&& 8) <> 0 then Some (cbvF64 bytes (pBase + 56)) else None
+                let cbOpt = if (f &&& 16) <> 0 then Some (cbvF64 bytes (pBase + 64), cbvF64 bytes (pBase + 72), cbvF64 bytes (pBase + 80), cbvF64 bytes (pBase + 88)) else None
+                let px, py, pw, ph = cbvF64 bytes (pBase + 96), cbvF64 bytes (pBase + 104), cbvF64 bytes (pBase + 112), cbvF64 bytes (pBase + 120)
+                let dx, dy = cbvStickyDelta baseX baseY boxW boxH lOpt rOpt tOpt bOpt cbOpt px py pw ph sx sy
+                scopes <- CbvScroll m :: scopes
+                if dx <> 0.0 || dy <> 0.0 then m <- Matrix3x2.multiply (Matrix3x2.translate dx dy) m
+            | 54 -> // SaveMask
+                let maskFb = getTempFb fb.W fb.H
+                dispatchCmdBufRange maskFb m aaSamples 0.0 0.0 zoom v hooks (p + 8) nextPos (depth + 1)
+                let tmp = getTempFb fb.W fb.H
+                scopes <- CbvMaskLayer (fb, maskFb, m, cbvCopyState state) :: scopes
+                fb <- tmp
+            | 55 -> // SaveBlendMode
+                let mode = cbvToBlendMode (cmdBufViewReadString v (cbvI32 bytes pBase))
+                let tmp = getTempFb fb.W fb.H
+                scopes <- CbvBlendLayer (fb, mode, m) :: scopes
+                fb <- tmp
+            | 56 -> // SaveMaskLuminance
+                let rawFb = getTempFb fb.W fb.H
+                dispatchCmdBufRange rawFb m aaSamples 0.0 0.0 zoom v hooks (p + 8) nextPos (depth + 1)
+                let maskFb = getTempFb fb.W fb.H
+                compositeFilteredLayer maskFb [ Custom cbvLuminanceToAlpha ] rawFb
+                releaseTempFb rawFb
+                let tmp = getTempFb fb.W fb.H
+                scopes <- CbvMaskLayer (fb, maskFb, m, cbvCopyState state) :: scopes
+                fb <- tmp
+            | 57 -> // ApplyBackdropFilter
+                let x, y, w, h = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                let radius = if (hdr.Flags &&& 1) <> 0 then Some (cbvF64 bytes (pBase + 32)) else None
+                let filters = cbvReadFilters v (cbvI32 bytes (pBase + 40)) (cbvI32 bytes (pBase + 44))
+                dispatchWithTransformAA fb m aaSamples (BackdropFilter (cbvGradFillPath x y w h radius, NonZero, filters, []))
+            | 58 -> // DamagePatch inline
+                let x, y, w, h = cbvF64 bytes pBase, cbvF64 bytes (pBase + 8), cbvF64 bytes (pBase + 16), cbvF64 bytes (pBase + 24)
+                let bg = cbvColor (cbvU32 bytes (pBase + 32))
+                let cx0 = max 0 (int (floor (x + m.DX)))
+                let cy0 = max 0 (int (floor (y + m.DY)))
+                let cx1 = min fb.W (int (ceil (x + w + m.DX)))
+                let cy1 = min fb.H (int (ceil (y + h + m.DY)))
+                if cx1 > cx0 && cy1 > cy0 then
+                    let pad = let raw = maxBlurPadCmdBuf v (p + 40) nextPos in if raw > 0 then raw + 1 else 0
+                    let px0, py0 = max 0 (cx0 - pad), max 0 (cy0 - pad)
+                    let px1, py1 = min fb.W (cx1 + pad), min fb.H (cy1 + pad)
+                    let tmp = rentFb false (px1 - px0) (py1 - py0)
+                    clearFb tmp bg
+                    dispatchCmdBufRange tmp { m with DX = m.DX - float px0; DY = m.DY - float py0 } aaSamples scrollX scrollY zoom v hooks (p + 40) nextPos (depth + 1)
+                    let sxC, syC = cx0 - px0, cy0 - py0
+                    let cwC, chC = cx1 - cx0, cy1 - cy0
+                    for row = 0 to chC - 1 do
+                        Framebuffer.blit tmp ((syC + row) * tmp.W + sxC) fb ((cy0 + row) * fb.W + cx0) cwC
+                    releaseTempFb tmp
+            | CmdOpStaticGroupBegin ->
+                dispatchCmdBufRange fb m aaSamples scrollX scrollY zoom v hooks (p + 8) nextPos (depth + 1)
+            | CmdOpScopeEnd -> ()
+            | other -> failwithf "Unsupported CmdBufView opcode %d" other
+            pos <- nextPos
+
+        // Unwind any unclosed scopes safely (never leak pooled framebuffers).
+        while not scopes.IsEmpty do
+            match scopes with
+            | CbvRectClip (prevFb, pm, ps, cx, cy, empty) :: rest ->
+                if not empty then restoreRegion prevFb cx cy fb
+                fb <- prevFb; m <- pm; state <- ps; scopes <- rest
+            | CbvMaskClip (prevFb, pm, ps, _, _, empty) :: rest ->
+                if not empty then releaseTempFb fb
+                fb <- prevFb; m <- pm; state <- ps; scopes <- rest
+            | CbvMaskLayer (prevFb, maskFb, pm, ps) :: rest ->
+                releaseTempFb fb; releaseTempFb maskFb
+                fb <- prevFb; m <- pm; state <- ps; scopes <- rest
+            | CbvFilterLayer (prevFb, _, pm) :: rest
+            | CbvBlendLayer (prevFb, _, pm) :: rest ->
+                releaseTempFb fb
+                fb <- prevFb; m <- pm; scopes <- rest
+            | CbvSaved (s, pm) :: rest -> state <- s; m <- pm; scopes <- rest
+            | CbvScroll pm :: rest -> m <- pm; scopes <- rest
+            | [] -> ()
+
+    /// Phase 3 public entry point: rasterizes a flat "DSL1" CmdBufView directly into `target`.
+    /// When `CmdBufFlagIsDamagePatch` is set and `DirtyRect` is present, repaints only the
+    /// blur-padded dirty rect into `target` (preserving the rest of `target`).
+    let rasterizeCmdBuf
+        (target: Framebuffer)
+        (view: CmdBufView)
+        (hooks: CmdBufHooks)
+        (scrollX: float)
+        (scrollY: float)
+        (zoom: float)
+        (aaSamples: int) : unit =
+        let baseM =
+            if zoom = 1.0 then Matrix3x2.translate (-scrollX) (-scrollY)
+            else Matrix3x2.multiply (Matrix3x2.translate (-scrollX) (-scrollY)) (Matrix3x2.scale zoom zoom)
+        if (view.Flags &&& CmdBufFlagIsDamagePatch) <> 0 then
+            match cmdBufViewReadDirtyRect view with
+            | Some r ->
+                let cx0 = max 0 (int (floor (float r.Pos.X + baseM.DX)))
+                let cy0 = max 0 (int (floor (float r.Pos.Y + baseM.DY)))
+                let cx1 = min target.W (int (ceil (float (r.Pos.X + r.Size.X) + baseM.DX)))
+                let cy1 = min target.H (int (ceil (float (r.Pos.Y + r.Size.Y) + baseM.DY)))
+                if cx1 > cx0 && cy1 > cy0 then
+                    let pad = let raw = maxBlurPadCmdBuf view 0 view.CmdLen in if raw > 0 then raw + 1 else 0
+                    let px0, py0 = max 0 (cx0 - pad), max 0 (cy0 - pad)
+                    let px1, py1 = min target.W (cx1 + pad), min target.H (cy1 + pad)
+                    let tmp = rentFb false (px1 - px0) (py1 - py0)
+                    clearFb tmp view.Background
+                    dispatchCmdBufRange tmp { baseM with DX = baseM.DX - float px0; DY = baseM.DY - float py0 } aaSamples scrollX scrollY zoom view hooks 0 view.CmdLen 0
+                    let sxC, syC = cx0 - px0, cy0 - py0
+                    let cwC, chC = cx1 - cx0, cy1 - cy0
+                    for row = 0 to chC - 1 do
+                        Framebuffer.blit tmp ((syC + row) * tmp.W + sxC) target ((cy0 + row) * target.W + cx0) cwC
+                    releaseTempFb tmp
+            | None ->
+                clearFb target view.Background
+                dispatchCmdBufRange target baseM aaSamples scrollX scrollY zoom view hooks 0 view.CmdLen 0
+        else
+            clearFb target view.Background
+            dispatchCmdBufRange target baseM aaSamples scrollX scrollY zoom view hooks 0 view.CmdLen 0
+#endif
+
     let create () : Backend =
         let mutable fb = Framebuffer.create 1 1 Color.black
         let mutable retainedFb : Framebuffer option = None
