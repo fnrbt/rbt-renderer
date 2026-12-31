@@ -2647,6 +2647,11 @@ module Raster =
                     pixel <- blurAverage scale bSum gSum rSum aSum
                 dst.[y * w + x] <- pixel
 
+#if !RBT && !FABLE_COMPILER
+    let private blurScratch = new System.Threading.ThreadLocal<uint32[]>(fun () -> [||])
+    let private shadowScratch = new System.Threading.ThreadLocal<uint32[]>(fun () -> [||])
+#endif
+
     // A private raster (e.g. a shadow mask) is already a writable first
     // buffer. Only filters whose input must survive need to copy it.
     let private blurInPlace (pixels: uint32[]) w h radius =
@@ -2656,12 +2661,20 @@ module Raster =
                     boxBlurHInto pixels scratch w h radius
                     boxBlurVInto scratch pixels w h radius
 #if !RBT && !FABLE_COMPILER
+            let needed = w * h
             // May be longer than w * h and hold old data. Both passes index by
             // w and h only, and each horizontal pass writes every pixel that the
             // vertical pass reads.
-            let scratch = System.Buffers.ArrayPool<uint32>.Shared.Rent(w * h)
-            try blur scratch
-            finally System.Buffers.ArrayPool<uint32>.Shared.Return(scratch)
+            if needed <= 1_048_576 then
+                let mutable scratch = blurScratch.Value
+                if scratch.Length < needed then
+                    scratch <- Array.zeroCreate<uint32> needed
+                    blurScratch.Value <- scratch
+                blur scratch
+            else
+                let scratch = System.Buffers.ArrayPool<uint32>.Shared.Rent(needed)
+                try blur scratch
+                finally System.Buffers.ArrayPool<uint32>.Shared.Return(scratch)
 #else
             blur (Array.zeroCreate<uint32> (w * h))
 #endif
@@ -2875,16 +2888,61 @@ module Raster =
             else rows <- 0
         | _ -> ()
         if rows > 0 then
-            let snapshot =
-                if rows = fb.H then Framebuffer.snapshot fb
-                else
-                    let crop = Array.zeroCreate<uint32> (fb.W * rows)
-                    Framebuffer.blit fb first (Framebuffer.ofArray crop fb.W rows) 0 crop.Length
-                    crop
-            let filtered = applyFiltersOwned fb.W rows filters snapshot
-            let pixels = fb.Pixels
-            for i = first to last do
-                if mask.[i] > 0uy then pixels.[i] <- filtered.[i - first]
+            let len = fb.W * rows
+#if !RBT && !FABLE_COMPILER
+            match filters with
+            | [ Blur radius ] ->
+                let crop = System.Buffers.ArrayPool<uint32>.Shared.Rent(len)
+                try
+                    fb.Px.Span.Slice(first, len).CopyTo(System.Span<uint32>(crop, 0, len))
+                    blurInPlace crop fb.W rows radius
+                    let pixels = fb.Pixels
+                    for i = first to last do
+                        if mask.[i] > 0uy then pixels.[i] <- crop.[i - first]
+                finally
+                    System.Buffers.ArrayPool<uint32>.Shared.Return(crop)
+            | [ DropShadow (dx, dy, blurRadius, shadowColor) ] ->
+                let crop = System.Buffers.ArrayPool<uint32>.Shared.Rent(len)
+                let shadow = System.Buffers.ArrayPool<uint32>.Shared.Rent(len)
+                try
+                    fb.Px.Span.Slice(first, len).CopyTo(System.Span<uint32>(crop, 0, len))
+                    System.Array.Clear(shadow, 0, len)
+                    let idxOffset = int dx
+                    let idyOffset = int dy
+                    for y = 0 to rows - 1 do
+                        let sy = y - idyOffset
+                        if sy >= 0 && sy < rows then
+                            let srcRow = sy * fb.W
+                            let dstRow = y * fb.W
+                            for x = 0 to fb.W - 1 do
+                                let sx = x - idxOffset
+                                if sx >= 0 && sx < fb.W then
+                                    let srcA = Pixel.a crop.[srcRow + sx]
+                                    if srcA > 0uy then
+                                        let a = float srcA / 255.0 * float shadowColor.A / 255.0
+                                        shadow.[dstRow + x] <- Pixel.fromColorPremul (Color.rgba shadowColor.R shadowColor.G shadowColor.B (byte (a * 255.0)))
+                    blurInPlace shadow fb.W rows blurRadius
+                    for i = 0 to len - 1 do
+                        if Pixel.a crop.[i] > 0uy then
+                            shadow.[i] <- blendPx crop.[i] shadow.[i]
+                    let pixels = fb.Pixels
+                    for i = first to last do
+                        if mask.[i] > 0uy then pixels.[i] <- shadow.[i - first]
+                finally
+                    System.Buffers.ArrayPool<uint32>.Shared.Return(shadow)
+                    System.Buffers.ArrayPool<uint32>.Shared.Return(crop)
+            | _ ->
+#endif
+                let snapshot =
+                    if rows = fb.H then Framebuffer.snapshot fb
+                    else
+                        let crop = Array.zeroCreate<uint32> len
+                        Framebuffer.blit fb first (Framebuffer.ofArray crop fb.W rows) 0 crop.Length
+                        crop
+                let filtered = applyFiltersOwned fb.W rows filters snapshot
+                let pixels = fb.Pixels
+                for i = first to last do
+                    if mask.[i] > 0uy then pixels.[i] <- filtered.[i - first]
 
     let private compositeFilteredLayer (fb: Framebuffer) (filters: Filter list) (tmp: Framebuffer) =
         let fpx = fb.Pixels
@@ -2899,18 +2957,77 @@ module Raster =
                 let cw = x1 - x0 + 1
                 let ch = y1 - y0 + 1
                 if cw > 0 && ch > 0 then
-                    let crop = Array.zeroCreate<uint32> (cw * ch)
-                    let target = Framebuffer.ofArray crop cw ch
-                    for y = 0 to ch - 1 do
-                        Framebuffer.blit tmp ((y0 + y) * tmp.W + x0) target (y * cw) cw
-                    let filtered = applyFiltersOwned cw ch filters crop
-                    for y = 0 to ch - 1 do
-                        let srcRow = y * cw
-                        let dstRow = (y0 + y) * fb.W + x0
-                        for x = 0 to cw - 1 do
-                            let sc = filtered.[srcRow + x]
-                            if Pixel.a sc > 0uy then
-                                fpx.[dstRow + x] <- blendPx sc fpx.[dstRow + x]
+                    let len = cw * ch
+#if !RBT && !FABLE_COMPILER
+                    match filters with
+                    | [ Blur radius ] ->
+                        let crop = System.Buffers.ArrayPool<uint32>.Shared.Rent(len)
+                        try
+                            let tpx = tmp.Pixels
+                            let cSpan = System.Span<uint32>(crop, 0, len)
+                            for y = 0 to ch - 1 do
+                                tpx.Slice((y0 + y) * tmp.W + x0, cw).CopyTo(cSpan.Slice(y * cw, cw))
+                            blurInPlace crop cw ch radius
+                            for y = 0 to ch - 1 do
+                                let srcRow = y * cw
+                                let dstRow = (y0 + y) * fb.W + x0
+                                for x = 0 to cw - 1 do
+                                    let sc = crop.[srcRow + x]
+                                    if Pixel.a sc > 0uy then
+                                        fpx.[dstRow + x] <- blendPx sc fpx.[dstRow + x]
+                        finally
+                            System.Buffers.ArrayPool<uint32>.Shared.Return(crop)
+                    | [ DropShadow (dx, dy, blurRadius, shadowColor) ] ->
+                        let crop = System.Buffers.ArrayPool<uint32>.Shared.Rent(len)
+                        let shadow = System.Buffers.ArrayPool<uint32>.Shared.Rent(len)
+                        try
+                            let tpx = tmp.Pixels
+                            let cSpan = System.Span<uint32>(crop, 0, len)
+                            for y = 0 to ch - 1 do
+                                tpx.Slice((y0 + y) * tmp.W + x0, cw).CopyTo(cSpan.Slice(y * cw, cw))
+                            System.Array.Clear(shadow, 0, len)
+                            let idxOffset = int dx
+                            let idyOffset = int dy
+                            for y = 0 to ch - 1 do
+                                let sy = y - idyOffset
+                                if sy >= 0 && sy < ch then
+                                    let srcRow = sy * cw
+                                    let dstRow = y * cw
+                                    for x = 0 to cw - 1 do
+                                        let sx = x - idxOffset
+                                        if sx >= 0 && sx < cw then
+                                            let srcA = Pixel.a crop.[srcRow + sx]
+                                            if srcA > 0uy then
+                                                let a = float srcA / 255.0 * float shadowColor.A / 255.0
+                                                shadow.[dstRow + x] <- Pixel.fromColorPremul (Color.rgba shadowColor.R shadowColor.G shadowColor.B (byte (a * 255.0)))
+                            blurInPlace shadow cw ch blurRadius
+                            for i = 0 to len - 1 do
+                                if Pixel.a crop.[i] > 0uy then
+                                    shadow.[i] <- blendPx crop.[i] shadow.[i]
+                            for y = 0 to ch - 1 do
+                                let srcRow = y * cw
+                                let dstRow = (y0 + y) * fb.W + x0
+                                for x = 0 to cw - 1 do
+                                    let sc = shadow.[srcRow + x]
+                                    if Pixel.a sc > 0uy then
+                                        fpx.[dstRow + x] <- blendPx sc fpx.[dstRow + x]
+                        finally
+                            System.Buffers.ArrayPool<uint32>.Shared.Return(shadow)
+                            System.Buffers.ArrayPool<uint32>.Shared.Return(crop)
+                    | _ ->
+#endif
+                        let crop = Array.zeroCreate<uint32> len
+                        let target = Framebuffer.ofArray crop cw ch
+                        for y = 0 to ch - 1 do
+                            Framebuffer.blit tmp ((y0 + y) * tmp.W + x0) target (y * cw) cw
+                        let filtered = applyFiltersOwned cw ch filters crop
+                        for y = 0 to ch - 1 do
+                            let srcRow = y * cw
+                            let dstRow = (y0 + y) * fb.W + x0
+                            for x = 0 to cw - 1 do
+                                let sc = filtered.[srcRow + x]
+                                if Pixel.a sc > 0uy then
+                                    fpx.[dstRow + x] <- blendPx sc fpx.[dstRow + x]
             | None -> ()
         | None ->
             // Custom passes observe the entire surface, even an empty one.
@@ -3794,16 +3911,47 @@ module Raster =
                         fb.Px.[i] <- blendPx src fb.Px.[i]
 #endif
 
-    let private rasterShadow w h radius color inset shifted original =
-        let pixels = Array.zeroCreate<uint32> (w * h)
+    let private rasterShadowInto (pixels: uint32[]) w h radius color inset shifted original =
+        let area = w * h
+        System.Array.Clear(pixels, 0, area)
         scanlineFill (Framebuffer.ofArray pixels w h) (flattenPath shifted) color EvenOdd
         blurInPlace pixels w h radius
         let mask = buildClipMask w h (flattenPath original) EvenOdd
-        for i = 0 to pixels.Length - 1 do
+        for i = 0 to area - 1 do
             if (mask.[i] > 0uy) <> inset then pixels.[i] <- 0u
+
+    let private rasterShadow w h radius color inset shifted original =
+        let pixels = Array.zeroCreate<uint32> (w * h)
+        rasterShadowInto pixels w h radius color inset shifted original
         pixels
 
 #if !RBT && !FABLE_COMPILER
+    let private exactPathBounds (segs: PathSeg list) : struct (float * float * float * float) =
+        let mutable any = false
+        let mutable minX = System.Double.PositiveInfinity
+        let mutable minY = System.Double.PositiveInfinity
+        let mutable maxX = System.Double.NegativeInfinity
+        let mutable maxY = System.Double.NegativeInfinity
+        let inline add (p: Vec2) =
+            any <- true
+            let x = float p.X
+            let y = float p.Y
+            if x < minX then minX <- x
+            if y < minY then minY <- y
+            if x > maxX then maxX <- x
+            if y > maxY then maxY <- y
+        let mutable cur = segs
+        while not cur.IsEmpty do
+            match cur.Head with
+            | MoveTo p | LineTo p -> add p
+            | QuadTo (cp, pt) -> add cp; add pt
+            | CubicTo (c1, c2, pt) -> add c1; add c2; add pt
+            | ArcTo (_, _, _, _, _, pt) -> add pt
+            | Close -> ()
+            cur <- cur.Tail
+        if any then struct (minX, minY, maxX, maxY)
+        else struct (0.0, 0.0, 0.0, 0.0)
+
     [<Struct>]
     type private BoxShadowKey =
         { CropW: int
@@ -3821,67 +3969,100 @@ module Raster =
           Original: PathSeg list
           Pixels: uint32[] }
 
+    type private ShadowCacheItem =
+        { Key: BoxShadowKey
+          Entry: ShadowCacheEntry }
+
     type private ShadowCacheState =
-        { Map: Dictionary<BoxShadowKey, ShadowCacheEntry>
-          Order: Queue<BoxShadowKey>
+        { Map: Dictionary<BoxShadowKey, ResizeArray<ShadowCacheEntry>>
+          Order: Queue<ShadowCacheItem>
+          mutable EntryCount: int
           mutable TotalPixels: int }
 
     let private shadowCache =
         new System.Threading.ThreadLocal<ShadowCacheState>(fun () ->
-            { Map = Dictionary<BoxShadowKey, ShadowCacheEntry>(64)
-              Order = Queue<BoxShadowKey>(64)
+            { Map = Dictionary<BoxShadowKey, ResizeArray<ShadowCacheEntry>>(64)
+              Order = Queue<ShadowCacheItem>(64)
+              EntryCount = 0
               TotalPixels = 0 })
 
+    /// Returns (pixels, pooledArrayOrNull). When pooledArrayOrNull is non-null, caller
+    /// must return it to ArrayPool<uint32>.Shared after blending.
     let private shadowPixels (w: int) (h: int) (radius: int) (color: Color) (inset: bool)
                              (rectOnly: bool) (oCr: float) (sCr: float) (m: Matrix3x2)
-                             (shifted: PathSeg list) (original: PathSeg list) : uint32[] =
+                             (shifted: PathSeg list) (original: PathSeg list) : struct (uint32[] * uint32[]) =
         // Budget clipped variants by area (8 MiB); cap single entries at 2 MiB.
         let area64 = int64 w * int64 h
-        if radius <= 0 || area64 <= 0L || area64 > 524_288L then
-            rasterShadow w h radius color inset shifted original
+        if area64 <= 0L then
+            struct ([||], null)
+        elif radius <= 0 || area64 > 524_288L then
+            let area = int area64
+            if area <= 1_048_576 then
+                let mutable buf = shadowScratch.Value
+                if buf.Length < area then
+                    buf <- Array.zeroCreate<uint32> area
+                    shadowScratch.Value <- buf
+                rasterShadowInto buf w h radius color inset shifted original
+                struct (buf, null)
+            else
+                let buf = System.Buffers.ArrayPool<uint32>.Shared.Rent(area)
+                rasterShadowInto buf w h radius color inset shifted original
+                struct (buf, buf)
         else
             let area = int area64
-            let ox0, oy0, ox1, oy1 =
+            let struct (ox0, oy0, ox1, oy1) =
                 match original with
-                | [ MoveTo p0; _; LineTo p2; _; Close ] -> float p0.X, float p0.Y, float p2.X, float p2.Y
-                | _ ->
-                    match pathBounds original with
-                    | Some (a, b, c, d) -> float a, float b, float c, float d
-                    | None -> 0.0, 0.0, 0.0, 0.0
-            let sx0, sy0, sx1, sy1 =
+                | [ MoveTo p0; _; LineTo p2; _; Close ] -> struct (float p0.X, float p0.Y, float p2.X, float p2.Y)
+                | _ -> exactPathBounds original
+            let struct (sx0, sy0, sx1, sy1) =
                 match shifted with
-                | [ MoveTo p0; _; LineTo p2; _; Close ] -> float p0.X, float p0.Y, float p2.X, float p2.Y
-                | _ ->
-                    match pathBounds shifted with
-                    | Some (a, b, c, d) -> float a, float b, float c, float d
-                    | None -> 0.0, 0.0, 0.0, 0.0
+                | [ MoveTo p0; _; LineTo p2; _; Close ] -> struct (float p0.X, float p0.Y, float p2.X, float p2.Y)
+                | _ -> exactPathBounds shifted
             let key : BoxShadowKey =
                 { CropW = w; CropH = h; BlurRadius = radius
                   ColorPacked = Pixel.pack color.B color.G color.R color.A
                   Inset = inset; RectOnly = rectOnly
                   Ox0 = ox0; Oy0 = oy0; Ox1 = ox1; Oy1 = oy1; OCr = oCr
-                  Sx0 = sx0; Sy0 = sy0; Sx1 = sx1; Sy1 = sy1; SCr = sCr
+                  Sx0 = sx0; Sy0 = sy0; Sx1 = sy1; Sy1 = sy1; SCr = sCr
                   M11 = m.M11; M12 = m.M12; M21 = m.M21; M22 = m.M22 }
             let state = shadowCache.Value
-            match state.Map.TryGetValue key with
-            | true, entry when entry.Pixels.Length = area && (rectOnly || (entry.Shifted = shifted && entry.Original = original)) ->
-                entry.Pixels
-            | true, _ ->
-                // Rare collision mismatch for non-RectOnly: recompute without corrupting existing entry.
-                rasterShadow w h radius color inset shifted original
-            | false, _ ->
-                while state.Order.Count > 0 && (state.Map.Count >= 64 || state.TotalPixels + area > 2_097_152) do
-                    let oldKey = state.Order.Dequeue()
-                    match state.Map.TryGetValue oldKey with
-                    | true, oldEntry ->
-                        state.TotalPixels <- state.TotalPixels - oldEntry.Pixels.Length
-                        state.Map.Remove oldKey |> ignore
-                    | false, _ -> ()
+            let mutable bucket = Unchecked.defaultof<ResizeArray<ShadowCacheEntry>>
+            let mutable hit : uint32[] = null
+            if state.Map.TryGetValue(key, &bucket) then
+                let mutable i = 0
+                while isNull hit && i < bucket.Count do
+                    let entry = bucket.[i]
+                    if entry.Pixels.Length = area && (rectOnly || (entry.Shifted = shifted && entry.Original = original)) then
+                        hit <- entry.Pixels
+                    i <- i + 1
+            if not (isNull hit) then
+                struct (hit, null)
+            else
+                while state.Order.Count > 0 && (state.EntryCount >= 64 || state.TotalPixels + area > 2_097_152) do
+                    let oldItem = state.Order.Dequeue()
+                    let mutable oldBucket = Unchecked.defaultof<ResizeArray<ShadowCacheEntry>>
+                    if state.Map.TryGetValue(oldItem.Key, &oldBucket) then
+                        let mutable idx = -1
+                        let mutable j = 0
+                        while idx < 0 && j < oldBucket.Count do
+                            if obj.ReferenceEquals(oldBucket.[j], oldItem.Entry) then idx <- j
+                            j <- j + 1
+                        if idx >= 0 then
+                            oldBucket.RemoveAt idx
+                            state.EntryCount <- state.EntryCount - 1
+                            state.TotalPixels <- state.TotalPixels - oldItem.Entry.Pixels.Length
+                            if oldBucket.Count = 0 then
+                                state.Map.Remove oldItem.Key |> ignore
                 let pixels = rasterShadow w h radius color inset shifted original
-                state.Map.[key] <- { Shifted = shifted; Original = original; Pixels = pixels }
-                state.Order.Enqueue key
+                let newEntry = { Shifted = shifted; Original = original; Pixels = pixels }
+                if not (state.Map.TryGetValue(key, &bucket)) then
+                    bucket <- ResizeArray<ShadowCacheEntry>(1)
+                    state.Map.[key] <- bucket
+                bucket.Add newEntry
+                state.Order.Enqueue { Key = key; Entry = newEntry }
+                state.EntryCount <- state.EntryCount + 1
                 state.TotalPixels <- state.TotalPixels + pixels.Length
-                pixels
+                struct (pixels, null)
 #endif
 
     let private coveredPixel (source: uint32) (original: uint32) (coverage: int) : uint32 =
@@ -4030,41 +4211,49 @@ module Raster =
                         let original = List.map local origPath
 #if RBT || FABLE_COMPILER
                         let pixels = rasterShadow cropW cropH blurRadius color inset shifted original
+                        let pooled : uint32[] = null
 #else
                         let rectOnly = shadowCr = 0.0 && cornerRadius.IsNone && m.M12 = 0.0 && m.M21 = 0.0
                         let oCr = match cornerRadius with Some cr -> float cr | None -> 0.0
-                        let pixels = shadowPixels cropW cropH blurRadius color inset rectOnly oCr shadowCr m shifted original
+                        let struct (pixels, pooled) = shadowPixels cropW cropH blurRadius color inset rectOnly oCr shadowCr m shifted original
 #endif
-                        let fpx = fb.Pixels
-                        let yStart = by0 - cropY0
-                        let yEnd = by1 - cropY0 - 1
-                        let xStart = bx0 - cropX0
-                        let xEnd = bx1 - cropX0 - 1
-                        match clip with
-                        | None ->
-                            for y = yStart to yEnd do
-                                let srcRow = y * cropW
-                                let dstRow = (cropY0 + y) * fb.W + cropX0
-                                for x = xStart to xEnd do
-                                    let sc = pixels.[srcRow + x]
-                                    if Pixel.a sc > 0uy then
-                                        let i = dstRow + x
-                                        fpx.[i] <- blendPx sc fpx.[i]
-                        | Some (cl, ct, cw, _ch, mask) ->
-                            // Inside [bx0, bx1) x [by0, by1), clip coords (u, v) are always in bounds.
-                            for y = yStart to yEnd do
-                                let srcRow = y * cropW
-                                let dstRow = (cropY0 + y) * fb.W + cropX0
-                                let maskRow = (cropY0 + y - ct) * cw + (cropX0 - cl)
-                                for x = xStart to xEnd do
-                                    let sc = pixels.[srcRow + x]
-                                    if Pixel.a sc > 0uy then
-                                        let coverage = int mask.[maskRow + x]
-                                        if coverage <> 0 then
+                        try
+                            let fpx = fb.Pixels
+                            let yStart = by0 - cropY0
+                            let yEnd = by1 - cropY0 - 1
+                            let xStart = bx0 - cropX0
+                            let xEnd = bx1 - cropX0 - 1
+                            match clip with
+                            | None ->
+                                for y = yStart to yEnd do
+                                    let srcRow = y * cropW
+                                    let dstRow = (cropY0 + y) * fb.W + cropX0
+                                    for x = xStart to xEnd do
+                                        let sc = pixels.[srcRow + x]
+                                        if Pixel.a sc > 0uy then
                                             let i = dstRow + x
-                                            let dst = fpx.[i]
-                                            let src = blendPx sc dst
-                                            fpx.[i] <- if coverage = 255 then src else coveredPixel src dst coverage
+                                            fpx.[i] <- blendPx sc fpx.[i]
+                            | Some (cl, ct, cw, _ch, mask) ->
+                                // Inside [bx0, bx1) x [by0, by1), clip coords (u, v) are always in bounds.
+                                for y = yStart to yEnd do
+                                    let srcRow = y * cropW
+                                    let dstRow = (cropY0 + y) * fb.W + cropX0
+                                    let maskRow = (cropY0 + y - ct) * cw + (cropX0 - cl)
+                                    for x = xStart to xEnd do
+                                        let sc = pixels.[srcRow + x]
+                                        if Pixel.a sc > 0uy then
+                                            let coverage = int mask.[maskRow + x]
+                                            if coverage <> 0 then
+                                                let i = dstRow + x
+                                                let dst = fpx.[i]
+                                                let src = blendPx sc dst
+                                                fpx.[i] <- if coverage = 255 then src else coveredPixel src dst coverage
+                        finally
+#if !RBT && !FABLE_COMPILER
+                            if not (isNull pooled) then
+                                System.Buffers.ArrayPool<uint32>.Shared.Return(pooled)
+#endif
+                            ()
         | _ -> invalidArg "cmd" "expected a box shadow"
 
 #if !RBT && !FABLE_COMPILER
@@ -5961,6 +6150,7 @@ module Raster =
                 else
                     match scrollBlurPad body with
                     | ValueNone -> false
+                    | ValueSome rawPad when rawPad > 48 -> false
                     | ValueSome rawPad ->
                         let blurPad = if rawPad > 0 then rawPad + 1 else 0
                         if (scrollDy <> 0 && blurPad * 2 >= targetH)
@@ -6003,14 +6193,53 @@ module Raster =
                                         if blurPad > 0 then
                                             dirty.Add { X0 = max 0 (targetW - blurPad); Y0 = topCoveredEnd; X1 = targetW; Y1 = botCoveredStart }
                                 for i = 0 to dynDirty.Count - 1 do
-                                    dirty.Add dynDirty.[i]
-                                let mutable dirtyArea = 0L
+                                    let d = dynDirty.[i]
+                                    if d.X1 > d.X0 && d.Y1 > d.Y0 then
+                                        dirty.Add d
+                                // Merge pairs whose blurPad-expanded union area does not exceed the sum
+                                // of their expanded areas (merges overlaps, containments, and adjacent strips
+                                // without bloating L-shapes).
+                                let inline expandedArea (r: DirtyRect) =
+                                    let px0 = max 0 (r.X0 - blurPad)
+                                    let py0 = max 0 (r.Y0 - blurPad)
+                                    let px1 = min targetW (r.X1 + blurPad)
+                                    let py1 = min targetH (r.Y1 + blurPad)
+                                    int64 (px1 - px0) * int64 (py1 - py0)
+                                let mutable mergedAny = true
+                                while mergedAny do
+                                    mergedAny <- false
+                                    let mutable i = 0
+                                    while i < dirty.Count do
+                                        let mutable a = dirty.[i]
+                                        let mutable aArea = expandedArea a
+                                        let mutable j = i + 1
+                                        while j < dirty.Count do
+                                            let b = dirty.[j]
+                                            let u : DirtyRect =
+                                                { X0 = min a.X0 b.X0
+                                                  Y0 = min a.Y0 b.Y0
+                                                  X1 = max a.X1 b.X1
+                                                  Y1 = max a.Y1 b.Y1 }
+                                            let uArea = expandedArea u
+                                            if uArea <= aArea + expandedArea b then
+                                                a <- u
+                                                aArea <- uArea
+                                                dirty.[i] <- a
+                                                dirty.RemoveAt j
+                                                mergedAny <- true
+                                            else
+                                                j <- j + 1
+                                        i <- i + 1
+                                let mutable totalExpandedArea = 0L
                                 for i = 0 to dirty.Count - 1 do
                                     let d = dirty.[i]
                                     if d.X1 > d.X0 && d.Y1 > d.Y0 then
-                                        dirtyArea <- dirtyArea + int64 (d.X1 - d.X0) * int64 (d.Y1 - d.Y0)
-                                let maxDirtyArea = (int64 targetW * int64 targetH * 3L) / 4L
-                                if dirtyArea >= maxDirtyArea then
+                                        totalExpandedArea <- totalExpandedArea + expandedArea d
+                                let viewportArea = int64 targetW * int64 targetH
+                                let maxDirtyArea = (viewportArea * 3L) / 4L
+                                if dirty.Count > 3
+                                   || totalExpandedArea >= maxDirtyArea
+                                   || (dirty.Count >= 2 && totalExpandedArea >= viewportArea / 2L) then
                                     false
                                 else
                                     // 1. Shift overlapping pixels inside retainedFb.
@@ -6030,7 +6259,7 @@ module Raster =
                                         // Moving UP (srcY > dstY) or pure horizontal (Span.CopyTo / Array.blit are memmove-safe).
                                         for y = 0 to copyH - 1 do
                                             Framebuffer.blit fb ((srcY + y) * targetW + srcX) fb ((dstY + y) * targetW + dstX) copyW
-                                    // 2. Re-render each dirty rect into a blurPad-expanded tmp buffer (matches viewport edge-clamping).
+                                    // 2. Re-render each merged dirty rect into a blurPad-expanded tmp buffer (matches viewport edge-clamping).
                                     for i = 0 to dirty.Count - 1 do
                                         let d = dirty.[i]
                                         if d.X1 > d.X0 && d.Y1 > d.Y0 then

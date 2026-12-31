@@ -49,7 +49,8 @@ void main() {
           mutable ScratchBytes: byte[]
           mutable ScratchTex: int
           mutable ScratchTexW: int
-          mutable ScratchTexH: int }
+          mutable ScratchTexH: int
+          mutable ScratchFbs: System.Collections.Generic.Dictionary<struct (int * int), System.Collections.Generic.Stack<Framebuffer>> }
 
     let ortho (w: float32) (h: float32) : float32[] =
         // Column-major orthographic projection: (0,0) top-left, (w,h) bottom-right, z=[-1,1]
@@ -478,6 +479,23 @@ void main() {
             st.ScratchBytes <- Array.zeroCreate<byte> minLen
         st.ScratchBytes
 
+    let private rentScratchFb (st: GlState) (w: int) (h: int) : Framebuffer =
+        let key = struct (w, h)
+        let mutable stack = Unchecked.defaultof<System.Collections.Generic.Stack<Framebuffer>>
+        if st.ScratchFbs.TryGetValue(key, &stack) && stack.Count > 0 then
+            stack.Pop()
+        else
+            Framebuffer.ofArray (GC.AllocateUninitializedArray<uint32>(w * h)) w h
+
+    let private releaseScratchFb (st: GlState) (fb: Framebuffer) =
+        let key = struct (fb.W, fb.H)
+        let mutable stack = Unchecked.defaultof<System.Collections.Generic.Stack<Framebuffer>>
+        if not (st.ScratchFbs.TryGetValue(key, &stack)) then
+            stack <- System.Collections.Generic.Stack<Framebuffer>()
+            st.ScratchFbs.[key] <- stack
+        if stack.Count < 16 then
+            stack.Push(fb)
+
     /// O(1) 16-tap deterministic content fingerprint so mutated reused arrays
     /// (e.g. Wayland SHM ring slots) are updated in place via glTexSubImage2D
     /// while unchanged textures hit the cache with 0 bytes copied!
@@ -627,6 +645,7 @@ void main() {
             st.ScratchTex <- 0
             st.ScratchTexW <- 0
             st.ScratchTexH <- 0
+        st.ScratchFbs.Clear()
 
     let captureCurrentFbToTexture (w: int) (h: int) : int =
         let mutable tex = 0
@@ -646,15 +665,19 @@ void main() {
 
     // Software rasterizer fallback: render command to softFb, composited in Finish
     let softwareFallback (st: GlState) (cmd: Cmd) (m: Matrix3x2) (softFb: Framebuffer) =
-        let tmpFb = Framebuffer.create softFb.W softFb.H { R = 0uy; G = 0uy; B = 0uy; A = 0uy }
-        Raster.dispatchWithTransformAA tmpFb m 1 cmd
-        let tpx = tmpFb.Px.Span
-        let fpx = softFb.Px.Span
-        for i = 0 to softFb.Px.Length - 1 do
-            let s = tpx.[i]
-            if Pixel.a s > 0uy then
-                fpx.[i] <- Raster.blendPx s fpx.[i]
-                softFbHasPixels <- true
+        let tmpFb = rentScratchFb st softFb.W softFb.H
+        tmpFb.Px.Span.Clear()
+        try
+            Raster.dispatchWithTransformAA tmpFb m 1 cmd
+            let tpx = tmpFb.Px.Span
+            let fpx = softFb.Px.Span
+            for i = 0 to softFb.Px.Length - 1 do
+                let s = tpx.[i]
+                if Pixel.a s > 0uy then
+                    fpx.[i] <- Raster.blendPx s fpx.[i]
+                    softFbHasPixels <- true
+        finally
+            releaseScratchFb st tmpFb
 
     let spreadToWrapMode (spread: SpreadMode) =
         match spread with
@@ -1103,50 +1126,57 @@ void main() {
         | ColorManagedGroup4 _ ->
             Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, st.ActiveFbo)
             let bytes = ensureScratchBytes st (st.W * st.H * 4)
-            let backdropArr = Array.zeroCreate<uint32> (st.W * st.H)
-            let backdrop = Framebuffer.ofArray backdropArr st.W st.H
-            readTransparencyPixels backdrop bytes
-            let clipActive = Gl.glIsEnabled(Gl.GL_STENCIL_TEST) <> 0uy
-            if softFbHasPixels then
-                let pending = softFb.Px.Span
-                let dst = backdrop.Px.Span
-                for i = 0 to softFb.Px.Length - 1 do
-                    if Pixel.a pending.[i] > 0uy then
-                        dst.[i] <- Raster.blendPx pending.[i] dst.[i]
-                pending.Clear()
+            let backdrop = rentScratchFb st st.W st.H
+            let scratch = rentScratchFb st st.W st.H
+            try
+                let backdropArr =
+                    match Framebuffer.tryGetArray backdrop with
+                    | Some arr -> arr
+                    | None -> invalidOp "Expected array-backed scratch framebuffer"
+                readTransparencyPixels backdrop bytes
+                let clipActive = Gl.glIsEnabled(Gl.GL_STENCIL_TEST) <> 0uy
+                if softFbHasPixels then
+                    let pending = softFb.Px.Span
+                    let dst = backdrop.Px.Span
+                    for i = 0 to softFb.Px.Length - 1 do
+                        if Pixel.a pending.[i] > 0uy then
+                            dst.[i] <- Raster.blendPx pending.[i] dst.[i]
+                    pending.Clear()
+                    Gl.glDisable(Gl.GL_STENCIL_TEST)
+                    Gl.glDisable(Gl.GL_BLEND)
+                    let texture = uploadTopDownToScratchTex st backdrop
+                    drawFullscreenQuad (GlslCompiler.buildPassthroughShader ()) texture 0
+                    restoreMainState st
+                    softFbHasPixels <- false
                 Gl.glDisable(Gl.GL_STENCIL_TEST)
-                Gl.glDisable(Gl.GL_BLEND)
+                let renderObject commands : ComponentCompositor.RasterRect =
+                    scratch.Px.Span.Clear()
+                    let target = renderToOffscreen st orthoBase m scratch commands st.W st.H
+                    Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, target.Fbo)
+                    let outArr = Array.zeroCreate<uint32> (st.W * st.H)
+                    let output = Framebuffer.ofArray outArr st.W st.H
+                    readTransparencyPixels output bytes
+                    let dest = output.Px.Span
+                    let fallback = scratch.Px.Span
+                    for i = 0 to output.Px.Length - 1 do
+                        if Pixel.a fallback.[i] > 0uy then
+                            dest.[i] <- Raster.blendPx fallback.[i] dest.[i]
+                    releaseFbo st.FboPool target
+                    Gl.glDisable(Gl.GL_STENCIL_TEST)
+                    restoreMainState st
+                    { ComponentCompositor.RasterRect.X = 0; Y = 0; Width = st.W; Height = st.H; Pixels = outArr }
+                let bounds _ : ComponentCompositor.Bounds = { X = 0; Y = 0; Width = st.W; Height = st.H }
+                // Compose directly in-place into backdropArr (zero ToArray / CopyTo round-trips)
+                ComponentCompositor.render st.W st.H backdropArr renderObject bounds cmd
+                Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, st.ActiveFbo)
+                restoreParentStencil clipActive
                 let texture = uploadTopDownToScratchTex st backdrop
+                Gl.glDisable(Gl.GL_BLEND)
                 drawFullscreenQuad (GlslCompiler.buildPassthroughShader ()) texture 0
                 restoreMainState st
-                softFbHasPixels <- false
-            let scratch = Framebuffer.create st.W st.H (Color.rgba 0uy 0uy 0uy 0uy)
-            Gl.glDisable(Gl.GL_STENCIL_TEST)
-            let renderObject commands : ComponentCompositor.RasterRect =
-                scratch.Px.Span.Clear()
-                let target = renderToOffscreen st orthoBase m scratch commands st.W st.H
-                Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, target.Fbo)
-                let outArr = Array.zeroCreate<uint32> (st.W * st.H)
-                let output = Framebuffer.ofArray outArr st.W st.H
-                readTransparencyPixels output bytes
-                let dest = output.Px.Span
-                let fallback = scratch.Px.Span
-                for i = 0 to output.Px.Length - 1 do
-                    if Pixel.a fallback.[i] > 0uy then
-                        dest.[i] <- Raster.blendPx fallback.[i] dest.[i]
-                releaseFbo st.FboPool target
-                Gl.glDisable(Gl.GL_STENCIL_TEST)
-                restoreMainState st
-                { ComponentCompositor.RasterRect.X = 0; Y = 0; Width = st.W; Height = st.H; Pixels = outArr }
-            let bounds _ : ComponentCompositor.Bounds = { X = 0; Y = 0; Width = st.W; Height = st.H }
-            // Compose directly in-place into backdropArr (zero ToArray / CopyTo round-trips)
-            ComponentCompositor.render st.W st.H backdropArr renderObject bounds cmd
-            Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, st.ActiveFbo)
-            restoreParentStencil clipActive
-            let texture = uploadTopDownToScratchTex st backdrop
-            Gl.glDisable(Gl.GL_BLEND)
-            drawFullscreenQuad (GlslCompiler.buildPassthroughShader ()) texture 0
-            restoreMainState st
+            finally
+                releaseScratchFb st scratch
+                releaseScratchFb st backdrop
         | Components4 _ ->
             invalidOp "Components4 requires a four-component transparency group"
         | TransparencyGroup _
@@ -1163,146 +1193,174 @@ void main() {
                 // In particular, a nonisolated group cannot be rendered on transparent
                 // and subsequently blended onto the parent's changed framebuffer.
                 Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, st.ActiveFbo)
-                let pixels = Array.zeroCreate<byte> (st.W * st.H * 4)
-                let backdrop = Framebuffer.create st.W st.H Color.black
-                readTransparencyPixels backdrop pixels
-                let clipActive = Gl.glIsEnabled(Gl.GL_STENCIL_TEST) <> 0uy
-                // A preceding software-fallback draw is logically part of this
-                // group's initial backdrop, even though the GL backend normally
-                // defers those pixels until Finish. Flush it before processing
-                // objects so ordering and nonisolation remain correct.
-                if softFbHasPixels then
-                    let pending = softFb.Px.Span
-                    let backdropPx = backdrop.Px.Span
-                    let mutable anyPending = false
-                    for i = 0 to softFb.Px.Length - 1 do
-                        if Pixel.a pending.[i] > 0uy then
-                            backdropPx.[i] <- Raster.blendPx pending.[i] backdropPx.[i]
-                            anyPending <- true
-                    if anyPending then
-                        pending.Clear()
-                        Gl.glDisable(Gl.GL_STENCIL_TEST)
-                        Gl.glDisable(Gl.GL_BLEND)
-                        let texture = uploadTransparencyPixels backdrop pixels
-                        drawFullscreenQuad (GlslCompiler.buildPassthroughShader ()) texture 0
-                        deleteTexture texture
-                        restoreMainState st
-                    softFbHasPixels <- false
-                // The parent stays in its own working space. Only nonisolated
-                // groups need a converted, immutable copy for object composition
-                // and subsequent source extraction.
-                let groupBackdrop =
-                    match conversion with
-                    | Some value when not isolated ->
-                        let converted = Framebuffer.create st.W st.H (Color.rgba 0uy 0uy 0uy 0uy)
-                        let parentPixels = backdrop.Px.Span
-                        let groupPixels = converted.Px.Span
-                        for i = 0 to backdrop.Px.Length - 1 do
-                            groupPixels.[i] <- Raster.convertTransparencyPixel value.ToGroup parentPixels.[i]
-                        converted
-                    | _ -> backdrop
+                let pixels = ensureScratchBytes st (st.W * st.H * 4)
+                let backdrop = rentScratchFb st st.W st.H
+                let mutable convertedOpt : Framebuffer option = None
+                let mutable groupOpt : Framebuffer option = None
+                let mutable alphaOpt : Framebuffer option = None
+                let mutable scratchOpt : Framebuffer option = None
+                let mutable sourceOpt : Framebuffer option = None
+                let mutable shapeOpt : Framebuffer option = None
+                let mutable candidateOpt : Framebuffer option = None
+                let mutable maskOpt : Framebuffer option = None
+                try
+                    readTransparencyPixels backdrop pixels
+                    let clipActive = Gl.glIsEnabled(Gl.GL_STENCIL_TEST) <> 0uy
+                    // A preceding software-fallback draw is logically part of this
+                    // group's initial backdrop, even though the GL backend normally
+                    // defers those pixels until Finish. Flush it before processing
+                    // objects so ordering and nonisolation remain correct.
+                    if softFbHasPixels then
+                        let pending = softFb.Px.Span
+                        let backdropPx = backdrop.Px.Span
+                        let mutable anyPending = false
+                        for i = 0 to softFb.Px.Length - 1 do
+                            if Pixel.a pending.[i] > 0uy then
+                                backdropPx.[i] <- Raster.blendPx pending.[i] backdropPx.[i]
+                                anyPending <- true
+                        if anyPending then
+                            pending.Clear()
+                            Gl.glDisable(Gl.GL_STENCIL_TEST)
+                            Gl.glDisable(Gl.GL_BLEND)
+                            let texture = uploadTopDownToScratchTex st backdrop
+                            drawFullscreenQuad (GlslCompiler.buildPassthroughShader ()) texture 0
+                            restoreMainState st
+                        softFbHasPixels <- false
+                    // The parent stays in its own working space. Only nonisolated
+                    // groups need a converted, immutable copy for object composition
+                    // and subsequent source extraction.
+                    let groupBackdrop =
+                        match conversion with
+                        | Some value when not isolated ->
+                            let converted = rentScratchFb st st.W st.H
+                            convertedOpt <- Some converted
+                            let parentPixels = backdrop.Px.Span
+                            let groupPixels = converted.Px.Span
+                            for i = 0 to backdrop.Px.Length - 1 do
+                                groupPixels.[i] <- Raster.convertTransparencyPixel value.ToGroup parentPixels.[i]
+                            converted
+                        | _ -> backdrop
 
-                let group = Framebuffer.create st.W st.H (if isolated then Color.rgba 0uy 0uy 0uy 0uy else Color.black)
-                if not isolated then groupBackdrop.Px.Span.CopyTo(group.Px.Span)
-                let alpha =
-                    if isolated && not knockout then group
-                    else Framebuffer.create st.W st.H (Color.rgba 0uy 0uy 0uy 0uy)
-                let scratch = Framebuffer.create st.W st.H (Color.rgba 0uy 0uy 0uy 0uy)
-                // The parent clip stencil belongs to the parent FBO; offscreen
-                // children must begin with an independent, empty stencil.
-                Gl.glDisable(Gl.GL_STENCIL_TEST)
-                let renderObject commands destination =
-                    scratch.Px.Span.Clear()
-                    let target = renderToOffscreen st orthoBase m scratch commands st.W st.H
-                    Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, target.Fbo)
-                    readTransparencyPixels destination pixels
-                    let dest = destination.Px.Span
-                    let fallback = scratch.Px.Span
-                    for i = 0 to destination.Px.Length - 1 do
-                        if Pixel.a fallback.[i] > 0uy then
-                            dest.[i] <- Raster.blendPx fallback.[i] dest.[i]
-                    releaseFbo st.FboPool target
+                    let group = rentScratchFb st st.W st.H
+                    groupOpt <- Some group
+                    if isolated then group.Px.Span.Clear()
+                    else groupBackdrop.Px.Span.CopyTo(group.Px.Span)
+                    let alpha =
+                        if isolated && not knockout then group
+                        else
+                            let a = rentScratchFb st st.W st.H
+                            alphaOpt <- Some a
+                            a.Px.Span.Clear()
+                            a
+                    let scratch = rentScratchFb st st.W st.H
+                    scratchOpt <- Some scratch
+                    // The parent clip stencil belongs to the parent FBO; offscreen
+                    // children must begin with an independent, empty stencil.
                     Gl.glDisable(Gl.GL_STENCIL_TEST)
-                    restoreMainState st
-                if isolated && not knockout then
-                    renderObject (children |> List.collect Raster.transparencyObjects) group
-                else
-                    let source = Framebuffer.create st.W st.H (Color.rgba 0uy 0uy 0uy 0uy)
-                    let mutable candidate = None
-                    let shape =
-                        if knockout then Some (Framebuffer.create st.W st.H (Color.rgba 0uy 0uy 0uy 0uy))
-                        else None
-                    let renderOnBackdrop obj (candidate: Framebuffer) =
+                    let renderObject commands destination =
                         scratch.Px.Span.Clear()
-                        let savedFbo = st.ActiveFbo
-                        let target = acquireFbo st.FboPool
-                        let savedClips = st.ActiveClips
-                        st.ActiveFbo <- target.Fbo
+                        let target = renderToOffscreen st orthoBase m scratch commands st.W st.H
                         Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, target.Fbo)
-                        st.ActiveClips <- []
-                        Gl.glViewport(0, 0, st.W, st.H)
-                        Gl.glClearColor(0.0f, 0.0f, 0.0f, 0.0f)
-                        Gl.glClear(Gl.GL_COLOR_BUFFER_BIT ||| Gl.GL_STENCIL_BUFFER_BIT)
-                        Gl.glDisable(Gl.GL_STENCIL_TEST)
-                        Gl.glDisable(Gl.GL_BLEND)
-                        let texture = uploadTransparencyPixels candidate pixels
-                        drawFullscreenQuad (GlslCompiler.buildPassthroughShader ()) texture 0
-                        deleteTexture texture
-                        restoreMainState st
-                        try dispatch st orthoBase m scratch obj
-                        finally st.ActiveClips <- savedClips
-                        Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, target.Fbo)
-                        readTransparencyPixels candidate pixels
-                        let dest = candidate.Px.Span
+                        readTransparencyPixels destination pixels
+                        let dest = destination.Px.Span
                         let fallback = scratch.Px.Span
-                        for i = 0 to candidate.Px.Length - 1 do
+                        for i = 0 to destination.Px.Length - 1 do
                             if Pixel.a fallback.[i] > 0uy then
                                 dest.[i] <- Raster.blendPx fallback.[i] dest.[i]
-                        st.ActiveFbo <- savedFbo
                         releaseFbo st.FboPool target
                         Gl.glDisable(Gl.GL_STENCIL_TEST)
                         restoreMainState st
-                    for child in children do
-                        for obj in Raster.transparencyObjects child do
-                            let sourceCmd, objectMode = Raster.transparencyObjectBlend obj
-                            renderObject [sourceCmd] source
-                            match shape with
-                            | Some shapeFb -> renderObject [Cmd.shapeOf obj] shapeFb
-                            | None -> ()
-                            if Raster.transparencyNeedsBackdrop obj then
-                                let candidateFb =
-                                    match candidate with
-                                    | Some value -> value
-                                    | None ->
-                                        let value = Framebuffer.create st.W st.H (Color.rgba 0uy 0uy 0uy 0uy)
-                                        candidate <- Some value
-                                        value
-                                if knockout then
-                                    if isolated then candidateFb.Px.Span.Clear()
-                                    else groupBackdrop.Px.Span.CopyTo(candidateFb.Px.Span)
-                                else group.Px.Span.CopyTo(candidateFb.Px.Span)
-                                renderOnBackdrop obj candidateFb
-                                Raster.accumulateTransparencyCandidate group alpha groupBackdrop candidateFb source shape isolated
-                            else
-                                Raster.accumulateTransparencyObject group alpha groupBackdrop source shape isolated objectMode
-                let mask =
-                    match maskCmds with
-                    | Some commands ->
-                        let maskFb = Framebuffer.create st.W st.H (Color.rgba 0uy 0uy 0uy 0uy)
-                        // Mask commands form a single transparency image.
-                        renderObject commands maskFb
-                        Some maskFb
-                    | None -> None
-                Raster.finishTransparencyGroup backdrop group alpha mask isolated opacity mode conversion groupBackdrop
-                // Replace the parent with its original backdrop plus exactly one
-                // group composite (not one composite per child).
-                Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, st.ActiveFbo)
-                restoreParentStencil clipActive
-                let texture = uploadTransparencyPixels backdrop pixels
-                Gl.glDisable(Gl.GL_BLEND)
-                drawFullscreenQuad (GlslCompiler.buildPassthroughShader ()) texture 0
-                deleteTexture texture
-                restoreMainState st
+                    if isolated && not knockout then
+                        renderObject (children |> List.collect Raster.transparencyObjects) group
+                    else
+                        let source = rentScratchFb st st.W st.H
+                        sourceOpt <- Some source
+                        let shape =
+                            if knockout then
+                                let s = rentScratchFb st st.W st.H
+                                shapeOpt <- Some s
+                                Some s
+                            else None
+                        let renderOnBackdrop obj (candidate: Framebuffer) =
+                            scratch.Px.Span.Clear()
+                            let savedFbo = st.ActiveFbo
+                            let target = acquireFbo st.FboPool
+                            let savedClips = st.ActiveClips
+                            st.ActiveFbo <- target.Fbo
+                            Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, target.Fbo)
+                            st.ActiveClips <- []
+                            Gl.glViewport(0, 0, st.W, st.H)
+                            Gl.glClearColor(0.0f, 0.0f, 0.0f, 0.0f)
+                            Gl.glClear(Gl.GL_COLOR_BUFFER_BIT ||| Gl.GL_STENCIL_BUFFER_BIT)
+                            Gl.glDisable(Gl.GL_STENCIL_TEST)
+                            Gl.glDisable(Gl.GL_BLEND)
+                            let texture = uploadTopDownToScratchTex st candidate
+                            drawFullscreenQuad (GlslCompiler.buildPassthroughShader ()) texture 0
+                            restoreMainState st
+                            try dispatch st orthoBase m scratch obj
+                            finally st.ActiveClips <- savedClips
+                            Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, target.Fbo)
+                            readTransparencyPixels candidate pixels
+                            let dest = candidate.Px.Span
+                            let fallback = scratch.Px.Span
+                            for i = 0 to candidate.Px.Length - 1 do
+                                if Pixel.a fallback.[i] > 0uy then
+                                    dest.[i] <- Raster.blendPx fallback.[i] dest.[i]
+                            st.ActiveFbo <- savedFbo
+                            releaseFbo st.FboPool target
+                            Gl.glDisable(Gl.GL_STENCIL_TEST)
+                            restoreMainState st
+                        for child in children do
+                            for obj in Raster.transparencyObjects child do
+                                let sourceCmd, objectMode = Raster.transparencyObjectBlend obj
+                                renderObject [sourceCmd] source
+                                match shape with
+                                | Some shapeFb -> renderObject [Cmd.shapeOf obj] shapeFb
+                                | None -> ()
+                                if Raster.transparencyNeedsBackdrop obj then
+                                    let candidateFb =
+                                        match candidateOpt with
+                                        | Some value -> value
+                                        | None ->
+                                            let value = rentScratchFb st st.W st.H
+                                            candidateOpt <- Some value
+                                            value
+                                    if knockout then
+                                        if isolated then candidateFb.Px.Span.Clear()
+                                        else groupBackdrop.Px.Span.CopyTo(candidateFb.Px.Span)
+                                    else group.Px.Span.CopyTo(candidateFb.Px.Span)
+                                    renderOnBackdrop obj candidateFb
+                                    Raster.accumulateTransparencyCandidate group alpha groupBackdrop candidateFb source shape isolated
+                                else
+                                    Raster.accumulateTransparencyObject group alpha groupBackdrop source shape isolated objectMode
+                    let mask =
+                        match maskCmds with
+                        | Some commands ->
+                            let maskFb = rentScratchFb st st.W st.H
+                            maskOpt <- Some maskFb
+                            // Mask commands form a single transparency image.
+                            renderObject commands maskFb
+                            Some maskFb
+                        | None -> None
+                    Raster.finishTransparencyGroup backdrop group alpha mask isolated opacity mode conversion groupBackdrop
+                    // Replace the parent with its original backdrop plus exactly one
+                    // group composite (not one composite per child).
+                    Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, st.ActiveFbo)
+                    restoreParentStencil clipActive
+                    let texture = uploadTopDownToScratchTex st backdrop
+                    Gl.glDisable(Gl.GL_BLEND)
+                    drawFullscreenQuad (GlslCompiler.buildPassthroughShader ()) texture 0
+                    restoreMainState st
+                finally
+                    match maskOpt with Some f -> releaseScratchFb st f | None -> ()
+                    match candidateOpt with Some f -> releaseScratchFb st f | None -> ()
+                    match shapeOpt with Some f -> releaseScratchFb st f | None -> ()
+                    match sourceOpt with Some f -> releaseScratchFb st f | None -> ()
+                    match scratchOpt with Some f -> releaseScratchFb st f | None -> ()
+                    match alphaOpt with Some f -> releaseScratchFb st f | None -> ()
+                    match groupOpt with Some f -> releaseScratchFb st f | None -> ()
+                    match convertedOpt with Some f -> releaseScratchFb st f | None -> ()
+                    releaseScratchFb st backdrop
 
 
         | FillRoundedRect (r, cr, c) ->
@@ -2434,7 +2492,8 @@ void main() {
               FboPool = createPool 1 1; ActiveFbo = 0; ActiveClips = []
               TexCache = System.Collections.Generic.Dictionary<uint32[], TexCacheEntry>()
               FrameSerial = 0L; BgraUploadSupported = 0; ScratchBytes = null
-              ScratchTex = 0; ScratchTexW = 0; ScratchTexH = 0 }
+              ScratchTex = 0; ScratchTexW = 0; ScratchTexH = 0
+              ScratchFbs = System.Collections.Generic.Dictionary<struct (int * int), System.Collections.Generic.Stack<Framebuffer>>() }
         let mutable softFb = Framebuffer.create 1 1 Color.black
         let mutable orthoBase = ortho 1.0f 1.0f
 
@@ -2544,7 +2603,8 @@ void main() {
               FboPool = createPool w h; ActiveFbo = 0; ActiveClips = []
               TexCache = System.Collections.Generic.Dictionary<uint32[], TexCacheEntry>()
               FrameSerial = 0L; BgraUploadSupported = 0; ScratchBytes = null
-              ScratchTex = 0; ScratchTexW = 0; ScratchTexH = 0 }
+              ScratchTex = 0; ScratchTexW = 0; ScratchTexH = 0
+              ScratchFbs = System.Collections.Generic.Dictionary<struct (int * int), System.Collections.Generic.Stack<Framebuffer>>() }
         let mutable softFb = Framebuffer.create w h { R = 0uy; G = 0uy; B = 0uy; A = 0uy }
         let mutable orthoBase = ortho (float32 w) (float32 h)
         let mutable colorTex = 0
