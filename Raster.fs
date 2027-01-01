@@ -10,6 +10,54 @@ open System.Runtime.Intrinsics
 
 module Raster =
 
+#if !RBT && !FABLE_COMPILER
+    let private reducedImageCache =
+        System.Runtime.CompilerServices.ConditionalWeakTable<Framebuffer, System.Collections.Concurrent.ConcurrentDictionary<struct (int * int * int * int * int * int), Framebuffer * Rect>>()
+
+    let getReducedImageCached (srcFb: Framebuffer) (srcRect: Rect) (dstRect: Rect) (transform: Matrix3x2) : Framebuffer * Rect * Rect * bool =
+        let sx, sy = float srcRect.Pos.X, float srcRect.Pos.Y
+        let sw, sh = float srcRect.Size.X, float srcRect.Size.Y
+        let dx, dy = float dstRect.Pos.X, float dstRect.Pos.Y
+        let dw, dh = float dstRect.Size.X, float dstRect.Size.Y
+        let xAxis = sqrt (transform.M11 * transform.M11 + transform.M12 * transform.M12)
+        let yAxis = sqrt (transform.M21 * transform.M21 + transform.M22 * transform.M22)
+        let determinant = abs (transform.M11 * transform.M22 - transform.M12 * transform.M21)
+        let xLength = if yAxis > 0.0 then abs dw * determinant / yAxis else 0.0
+        let yLength = if xAxis > 0.0 then abs dh * determinant / xAxis else 0.0
+        let isAxisAlignedUnscaled =
+            transform.M11 = 1.0 && transform.M12 = 0.0 && transform.M21 = 0.0 && transform.M22 = 1.0
+        if srcFb.W <= 0 || srcFb.H <= 0 || sw <= 0.0 || sh <= 0.0 || xLength <= 0.0 || yLength <= 0.0 ||
+           (xLength >= sw && yLength >= sh) then
+            srcFb, srcRect, dstRect, true
+        else
+            let targetW =
+                if isAxisAlignedUnscaled then float (max 1 (int (round (min sw xLength))))
+                else min sw xLength
+            let targetH =
+                if isAxisAlignedUnscaled then float (max 1 (int (round (min sh yLength))))
+                else min sh yLength
+            let rw = max 1 (int (ceil targetW))
+            let rh = max 1 (int (ceil targetH))
+            let key =
+                struct (
+                    int (round (sx * 100.0)),
+                    int (round (sy * 100.0)),
+                    int (round (sw * 100.0)),
+                    int (round (sh * 100.0)),
+                    rw,
+                    rh)
+            let perFb = reducedImageCache.GetOrCreateValue(srcFb)
+            let reducedFb, reducedSrc =
+                perFb.GetOrAdd(key, fun _ ->
+                    let targetDst = rect dx dy (float rw) (float rh)
+                    ImageReduction.prepare srcFb srcRect targetDst Matrix3x2.identity)
+            if isAxisAlignedUnscaled && xLength <= sw && yLength <= sh
+               && abs (float reducedFb.W - dw) <= 1.0 && abs (float reducedFb.H - dh) <= 1.0 then
+                reducedFb, reducedSrc, rect dx dy (float reducedFb.W) (float reducedFb.H), false
+            else
+                reducedFb, reducedSrc, dstRect, true
+#endif
+
     // ── Temp framebuffer pool ──
     // Avoids allocating ~3MB per Group/Clip/Mask/etc. per frame.
 #if RBT
@@ -1115,35 +1163,76 @@ module Raster =
 
     /// Stroke contours retain whether they ended with Close. An open contour
     /// returning to its start still has two endpoint caps, not a closing join.
-    let flattenStrokePath (segs: PathSeg list) =
+    let private flattenStrokePathWith (point: Vec2 -> struct (float * float)) radiusScale
+                                      (orientArc: float -> float -> float -> bool -> struct (float * bool))
+                                      (segs: PathSeg list) : ((float * float) list * bool) list =
         let contours = ResizeArray<(float * float) list * bool>()
-        let current = ResizeArray<PathSeg>()
-        let mutable start = vec2 0.0 0.0
+        let cur = ResizeArray<float * float>()
+        let tmp = ResizeArray<float * float>()
+        let mutable cx, cy = 0.0, 0.0
+        let mutable startX, startY = 0.0, 0.0
+        let inline addPt x y =
+            if cur.Count = 0 then cur.Add(x, y)
+            else
+                let px, py = cur.[cur.Count - 1]
+                if px <> x || py <> y then cur.Add(x, y)
         let finish closed =
-            for contour in flattenPath (List.ofSeq current) do
-                let points =
-                    contour
-                    |> List.fold (fun acc point ->
-                        match acc with
-                        | previous :: _ when previous = point -> acc
-                        | _ -> point :: acc) []
-                    |> List.rev
-                if points.Length > 1 then contours.Add(points, closed)
-            current.Clear()
-        for segment in segs do
-            match segment with
-            | MoveTo point ->
+            if cur.Count > 1 then
+                contours.Add(Seq.toList cur, closed)
+            cur.Clear()
+        for seg in segs do
+            match seg with
+            | MoveTo p ->
                 finish false
-                start <- point
-                current.Add segment
+                let struct (nx, ny) = point p
+                cx <- nx; cy <- ny
+                startX <- cx; startY <- cy
+                addPt cx cy
+            | LineTo p ->
+                let struct (nx, ny) = point p
+                addPt nx ny
+                cx <- nx; cy <- ny
+            | QuadTo (cp, pt) ->
+                let struct (qx, qy) = point cp
+                let struct (nx, ny) = point pt
+                tmp.Clear()
+                tmp.Add(cx, cy)
+                appendQuad tmp cx cy qx qy nx ny 0.5
+                for i = 1 to tmp.Count - 1 do
+                    let px, py = tmp.[i]
+                    addPt px py
+                cx <- nx; cy <- ny
+            | CubicTo (c1, c2, pt) ->
+                let struct (ax, ay) = point c1
+                let struct (bx, by) = point c2
+                let struct (nx, ny) = point pt
+                tmp.Clear()
+                tmp.Add(cx, cy)
+                appendCubic tmp cx cy ax ay bx by nx ny 0.5
+                for i = 1 to tmp.Count - 1 do
+                    let px, py = tmp.[i]
+                    addPt px py
+                cx <- nx; cy <- ny
+            | ArcTo (rx, ry, rot, la, sw, pt) ->
+                let struct (nx, ny) = point pt
+                let struct (rot', sw') = orientArc (float rx) (float ry) rot sw
+                let pts = flattenArc cx cy (float rx * radiusScale) (float ry * radiusScale) rot' la sw' nx ny 0.5
+                for i = 0 to pts.Count - 1 do
+                    let px, py = pts.[i]
+                    addPt px py
+                cx <- nx; cy <- ny
             | Close ->
-                current.Add Close
+                if cur.Count > 0 then
+                    addPt startX startY
                 finish true
                 // A later segment after Close begins at the closed start.
-                current.Add(MoveTo start)
-            | _ -> current.Add segment
+                cx <- startX; cy <- startY
+                addPt cx cy
         finish false
-        List.ofSeq contours
+        Seq.toList contours
+
+    let flattenStrokePath (segs: PathSeg list) =
+        flattenStrokePathWith (fun p -> struct (float p.X, float p.Y)) 1.0 keepArc segs
 
 
     // ── Scanline fill ──
@@ -1316,7 +1405,9 @@ module Raster =
           mutable Edges: float[]
           mutable Starts: int[]
           mutable Next: int[]
-          mutable Active: int[] }
+          mutable Active: int[]
+          mutable FlatXY: float[]
+          mutable FlatOffsets: int[] }
 
     let private coverageScratchPool =
         new System.Threading.ThreadLocal<CoverageScratch>(fun () ->
@@ -1326,18 +1417,50 @@ module Raster =
               Edges = Array.empty
               Starts = Array.empty
               Next = Array.empty
-              Active = Array.empty })
+              Active = Array.empty
+              FlatXY = Array.empty
+              FlatOffsets = Array.empty })
+
+    let private packContoursXY (s: CoverageScratch) (contours: (float * float) list list) : int =
+        let mutable cCount = 0
+        let mutable pCount = 0
+        for contour in contours do
+            cCount <- cCount + 1
+            let mutable cur = contour
+            while not cur.IsEmpty do
+                pCount <- pCount + 1
+                cur <- cur.Tail
+        if s.FlatOffsets.Length < cCount + 1 then
+            s.FlatOffsets <- Array.zeroCreate<int> (max 16 (cCount + 1))
+        if s.FlatXY.Length < pCount * 2 then
+            s.FlatXY <- Array.zeroCreate<float> (max 64 (pCount * 2))
+        let offsets = s.FlatOffsets
+        let xy = s.FlatXY
+        let mutable ci = 0
+        let mutable pi = 0
+        for contour in contours do
+            offsets.[ci] <- pi
+            ci <- ci + 1
+            let mutable cur = contour
+            while not cur.IsEmpty do
+                let x, y = cur.Head
+                xy.[pi * 2] <- x
+                xy.[pi * 2 + 1] <- y
+                pi <- pi + 1
+                cur <- cur.Tail
+        offsets.[ci] <- pi
+        ci
 #endif
 
     // Fills and masks share geometric coverage, not quantized bytes: a paint
     // scales its alpha before truncation. Emit a run of identical rows at once.
-    let private coverageRuns left minY w maxY (contours: (float * float) list list) (n: int) fillRule
-                             (emit: int -> int -> float[] -> int -> int -> unit) =
+    let private coverageRunsXY left minY w maxY (xy: float[]) (offsets: int[]) (contourCount: int) (n: int) fillRule
+                               (emit: int -> int -> float[] -> int -> int -> unit) =
         let mutRowCount = max 0 (maxY - minY + 1)
         let mutable capacity = 0
         if minY <= maxY then
-            for contour in contours do
-                capacity <- capacity + max 0 (contour.Length - 1)
+            for c = 0 to contourCount - 1 do
+                capacity <- capacity + max 0 (offsets.[c + 1] - offsets.[c] - 1)
 #if !RBT
         let pool = coverageScratchPool.Value
         let pooled = not pool.InUse
@@ -1346,7 +1469,7 @@ module Raster =
                 pool.InUse <- true
                 pool
             else
-                { InUse = true; Coverage = Array.empty; Hits = ResizeArray(); Edges = Array.empty; Starts = Array.empty; Next = Array.empty; Active = Array.empty }
+                { InUse = true; Coverage = Array.empty; Hits = ResizeArray(); Edges = Array.empty; Starts = Array.empty; Next = Array.empty; Active = Array.empty; FlatXY = Array.empty; FlatOffsets = Array.empty }
         let mutable coverageClean = true
         try
             if s.Coverage.Length < w then s.Coverage <- Array.zeroCreate<float> w
@@ -1368,12 +1491,15 @@ module Raster =
 #endif
             let mutable edgeCount = 0
             if minY <= maxY then
-                for contour in contours do
-                    let mutable pts = contour
-                    while not pts.IsEmpty && not pts.Tail.IsEmpty do
-                        let x0, y0 = pts.Head
-                        pts <- pts.Tail
-                        let x1, y1 = pts.Head
+                for c = 0 to contourCount - 1 do
+                    let pStart = offsets.[c]
+                    let pEnd = offsets.[c + 1]
+                    let mutable idx = pStart
+                    while idx + 1 < pEnd do
+                        let x0 = xy.[idx * 2]
+                        let y0 = xy.[idx * 2 + 1]
+                        let x1 = xy.[(idx + 1) * 2]
+                        let y1 = xy.[(idx + 1) * 2 + 1]
                         let lo, hi = min y0 y1, max y0 y1
                         if hi > float minY && lo < float maxY + 1.0 && y0 <> y1 then
                             let start = if lo > float minY then int lo - minY else 0
@@ -1385,6 +1511,7 @@ module Raster =
                             edges.[e + 2] <- x1
                             edges.[e + 3] <- y1
                             edgeCount <- edgeCount + 1
+                        idx <- idx + 1
 #if !RBT
             if s.Active.Length < edgeCount then s.Active <- Array.zeroCreate<int> edgeCount
             let active = s.Active
@@ -1462,6 +1589,150 @@ module Raster =
             if pooled then pool.InUse <- false
 #endif
 
+    let private coverageRuns left minY w maxY (contours: (float * float) list list) (n: int) fillRule
+                             (emit: int -> int -> float[] -> int -> int -> unit) =
+#if !RBT
+        let pool = coverageScratchPool.Value
+        let pooled = not pool.InUse
+        let s =
+            if pooled then
+                pool.InUse <- true
+                pool
+            else
+                { InUse = true; Coverage = Array.empty; Hits = ResizeArray(); Edges = Array.empty; Starts = Array.empty; Next = Array.empty; Active = Array.empty; FlatXY = Array.empty; FlatOffsets = Array.empty }
+        try
+            let cCount = packContoursXY s contours
+            let xy = s.FlatXY
+            let offsets = s.FlatOffsets
+            // Keep pooled XY alive while delegating by running with a temporary non-pooled inner call if needed;
+            // actually set pooled=false only when copying would be required — safe because we already own s.
+            pool.InUse <- true
+            let mutRowCount = max 0 (maxY - minY + 1)
+            let mutable capacity = 0
+            if minY <= maxY then
+                for c = 0 to cCount - 1 do
+                    capacity <- capacity + max 0 (offsets.[c + 1] - offsets.[c] - 1)
+            let mutable coverageClean = true
+            try
+                if s.Coverage.Length < w then s.Coverage <- Array.zeroCreate<float> w
+                if s.Edges.Length < capacity * 4 then s.Edges <- Array.zeroCreate<float> (capacity * 4)
+                if s.Starts.Length < mutRowCount then s.Starts <- Array.create mutRowCount (-1)
+                elif mutRowCount > 0 then System.Array.Fill(s.Starts, -1, 0, mutRowCount)
+                if s.Next.Length < capacity then s.Next <- Array.zeroCreate<int> capacity
+                let coverage = s.Coverage
+                let hits = s.Hits
+                let edges = s.Edges
+                let starts = s.Starts
+                let next = s.Next
+                let mutable edgeCount = 0
+                if minY <= maxY then
+                    for c = 0 to cCount - 1 do
+                        let pStart = offsets.[c]
+                        let pEnd = offsets.[c + 1]
+                        let mutable idx = pStart
+                        while idx + 1 < pEnd do
+                            let x0 = xy.[idx * 2]
+                            let y0 = xy.[idx * 2 + 1]
+                            let x1 = xy.[(idx + 1) * 2]
+                            let y1 = xy.[(idx + 1) * 2 + 1]
+                            let lo, hi = min y0 y1, max y0 y1
+                            if hi > float minY && lo < float maxY + 1.0 && y0 <> y1 then
+                                let start = if lo > float minY then int lo - minY else 0
+                                next.[edgeCount] <- starts.[start]
+                                starts.[start] <- edgeCount
+                                let e = edgeCount * 4
+                                edges.[e] <- x0
+                                edges.[e + 1] <- y0
+                                edges.[e + 2] <- x1
+                                edges.[e + 3] <- y1
+                                edgeCount <- edgeCount + 1
+                            idx <- idx + 1
+                if s.Active.Length < edgeCount then s.Active <- Array.zeroCreate<int> edgeCount
+                let active = s.Active
+                let mutable activeCount = 0
+                let mutable row = minY
+                while row <= maxY do
+                    let mutable dirtyStart = w
+                    let mutable dirtyEnd = -1
+                    let mutable kept = 0
+                    for i = 0 to activeCount - 1 do
+                        let e = active.[i] * 4
+                        if max edges.[e + 1] edges.[e + 3] > float row then
+                            active.[kept] <- active.[i]
+                            kept <- kept + 1
+                    activeCount <- kept
+                    let mutable edge = starts.[row - minY]
+                    while edge >= 0 do
+                        activeCount <- activeCount + 1
+                        edge <- next.[edge]
+                    edge <- starts.[row - minY]
+                    let mutable slot = activeCount - 1
+                    while edge >= 0 do
+                        if kept > 0 && active.[kept - 1] > edge then
+                            kept <- kept - 1
+                            active.[slot] <- active.[kept]
+                        else
+                            active.[slot] <- edge
+                            edge <- next.[edge]
+                        slot <- slot - 1
+                    let mutable limit = maxY + 1
+                    for i = 0 to activeCount - 1 do
+                        let e = active.[i] * 4
+                        let y0, y1 = edges.[e + 1], edges.[e + 3]
+                        let lo, hi = min y0 y1, max y0 y1
+                        if edges.[e] <> edges.[e + 2] || lo > float row then limit <- row + 1
+                        elif hi < float limit then limit <- max (row + 1) (int hi)
+                    let mutable nextRow = row + 1
+                    while nextRow < limit && starts.[nextRow - minY] < 0 do
+                        nextRow <- nextRow + 1
+                    for sub = 0 to n - 1 do
+                        hits.Clear()
+                        let scanY = float row + (float sub + 0.5) / float n
+                        for i = 0 to activeCount - 1 do
+                            let e = active.[i] * 4
+                            let y0, y1 = edges.[e + 1], edges.[e + 3]
+                            if (y0 <= scanY) <> (y1 <= scanY) then
+                                let x0, x1 = edges.[e], edges.[e + 2]
+                                let t = (scanY - y0) / (y1 - y0)
+                                hits.Add(struct (x0 + t * (x1 - x0), if y0 < y1 then 1 else -1))
+                        sortMaskHits hits
+                        let mutable winding = 0
+                        let mutable spanStart = 0.0
+                        for j = 0 to hits.Count - 1 do
+                            let struct (xHit, dir) = hits.[j]
+                            if winding = 0 then spanStart <- xHit
+                            winding <- if fillRule = EvenOdd then 1 - winding else winding + dir
+                            if winding = 0 then addSpanCoverageAtTracked left coverage w spanStart xHit &dirtyStart &dirtyEnd
+                    if dirtyEnd >= dirtyStart then coverageClean <- false
+                    emit row nextRow coverage dirtyStart dirtyEnd
+                    if dirtyEnd >= dirtyStart then
+                        Array.fill coverage dirtyStart (dirtyEnd - dirtyStart + 1) 0.0
+                        coverageClean <- true
+                    row <- nextRow
+            finally
+                if not coverageClean && w > 0 then Array.fill s.Coverage 0 w 0.0
+        finally
+            if pooled then pool.InUse <- false
+#else
+        let cCount = contours.Length
+        let offsets = Array.zeroCreate<int> (cCount + 1)
+        let mutable pCount = 0
+        for contour in contours do
+            pCount <- pCount + contour.Length
+        let xy = Array.zeroCreate<float> (pCount * 2)
+        let mutable ci = 0
+        let mutable pi = 0
+        for contour in contours do
+            offsets.[ci] <- pi
+            ci <- ci + 1
+            for x, y in contour do
+                xy.[pi * 2] <- x
+                xy.[pi * 2 + 1] <- y
+                pi <- pi + 1
+        offsets.[ci] <- pi
+        coverageRunsXY left minY w maxY xy offsets ci n fillRule emit
+#endif
+
     // Quantize the first row of each run into mask at (row - top) * stride.
     // A zero stride reuses one row, so uncovered bytes must be cleared. A stride
     // of w fills a complete mask, which must arrive zeroed.
@@ -1475,21 +1746,49 @@ module Raster =
                 if iy < minY then minY <- iy
                 if iy > maxY then maxY <- iy
         let n = max 1 samples
+        let fullCoverage = float n
         coverageRuns left (max top minY) w (min (top + h - 1) maxY) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
             if dirtyEnd >= dirtyStart then
                 let start = (row - top) * stride
                 if stride = 0 then
-                    for x = dirtyStart to dirtyEnd do
+                    let mutable x = dirtyStart
+                    while x <= dirtyEnd do
                         let covered = coverage.[x]
-                        if covered > 0.0 then
+                        if covered >= fullCoverage then
+                            let runStart = x
+                            x <- x + 1
+                            while x <= dirtyEnd && coverage.[x] >= fullCoverage do
+                                x <- x + 1
+#if !RBT && !FABLE_COMPILER
+                            System.Span<byte>(mask, runStart, x - runStart).Fill(255uy)
+#else
+                            Array.fill mask runStart (x - runStart) 255uy
+#endif
+                        elif covered > 0.0 then
                             mask.[x] <- byte (min 255.0 (255.0 * min 1.0 (covered / float n)))
+                            x <- x + 1
                         else
                             mask.[x] <- 0uy
+                            x <- x + 1
                 else
-                    for x = dirtyStart to dirtyEnd do
+                    let mutable x = dirtyStart
+                    while x <= dirtyEnd do
                         let covered = coverage.[x]
-                        if covered > 0.0 then
+                        if covered >= fullCoverage then
+                            let runStart = x
+                            x <- x + 1
+                            while x <= dirtyEnd && coverage.[x] >= fullCoverage do
+                                x <- x + 1
+#if !RBT && !FABLE_COMPILER
+                            System.Span<byte>(mask, start + runStart, x - runStart).Fill(255uy)
+#else
+                            Array.fill mask (start + runStart) (x - runStart) 255uy
+#endif
+                        elif covered > 0.0 then
                             mask.[start + x] <- byte (min 255.0 (255.0 * min 1.0 (covered / float n)))
+                            x <- x + 1
+                        else
+                            x <- x + 1
             emit row nextRow dirtyStart dirtyEnd)
 
     let private buildMaskAA left top (w: int) (h: int) (contours: (float * float) list list) (samples: int) (fillRule: FillRule) : byte[] =
@@ -1721,6 +2020,83 @@ module Raster =
                                                             px.[offset + x] <- blendPx src px.[offset + x]
                                                         x <- x + 1)
                             else
+#if !RBT && !FABLE_COMPILER
+                                if sorted.Length = 2 then
+                                    let fullCoverage = float n
+                                    let a = sorted.[0]
+                                    let b = sorted.[1]
+                                    let o0 = a.Offset
+                                    let o1 = b.Offset
+                                    let dOff = o1 - o0
+                                    let c0 = a.StopColor
+                                    let c1 = b.StopColor
+                                    let isOpaque = c0.A = 255uy && c1.A = 255uy
+                                    let c0r, c0g, c0b = float c0.R, float c0.G, float c0.B
+                                    let c1r, c1g, c1b = float c1.R, float c1.G, float c1.B
+                                    let dR, dG, dB = c1r - c0r, c1g - c0g, c1b - c0b
+                                    let a0 = if isOpaque then 1.0 else float c0.A / 255.0
+                                    let a1 = if isOpaque then 1.0 else float c1.A / 255.0
+                                    let pr0, pg0, pb0 = c0r * a0, c0g * a0, c0b * a0
+                                    let dpr, dpg, dpb = c1r * a1 - pr0, c1g * a1 - pg0, c1b * a1 - pb0
+                                    let da = a1 - a0
+                                    let full0 = source c0 fullCoverage
+                                    let full1 = source c1 fullCoverage
+                                    let inline sample2StopColor (t: float) =
+                                        if t <= o0 then c0
+                                        elif t >= o1 then c1
+                                        else
+                                            let f = if o1 = o0 then 0.0 else (t - o0) / dOff
+                                            if isOpaque then
+                                                let inline toByte (v: float) = byte (max 0.0 (min 255.0 (v + 0.5)))
+                                                Color.rgba (toByte (c0r + dR * f)) (toByte (c0g + dG * f)) (toByte (c0b + dB * f)) 255uy
+                                            else
+                                                let pr = pr0 + dpr * f
+                                                let pg = pg0 + dpg * f
+                                                let pb = pb0 + dpb * f
+                                                let pa = a0 + da * f
+                                                if pa <= 0.0 then Color.rgba 0uy 0uy 0uy 0uy
+                                                else
+                                                    let inline toByte (v: float) = byte (max 0.0 (min 255.0 (v / pa + 0.5)))
+                                                    Color.rgba (toByte pr) (toByte pg) (toByte pb) (byte (max 0.0 (min 255.0 (pa * 255.0 + 0.5))))
+                                    let inline sample2StopFull (t: float) =
+                                        if t <= o0 then full0
+                                        elif t >= o1 then full1
+                                        else
+                                            let c = sample2StopColor t
+                                            if not glyph && isOpaque then Pixel.pack c.B c.G c.R 255uy
+                                            else source c fullCoverage
+                                    let gradScratch = linearGradScratch.Value
+                                    if gradScratch.FullSrc.Length < w then
+                                        gradScratch.FullSrc <- Array.zeroCreate<uint32> w
+                                    let rowBuf = gradScratch.FullSrc
+                                    coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
+                                        if dirtyEnd >= dirtyStart then
+                                            let px = fb.Pixels
+                                            let stride = fb.W
+                                            for y = row to nextRow - 1 do
+                                                let offset = y * stride + left
+                                                let pyDy = (float y - p0y) * dy
+                                                let mutable x = dirtyStart
+                                                while x <= dirtyEnd do
+                                                    let covered = coverage.[x]
+                                                    if covered >= fullCoverage then
+                                                        let runStart = x
+                                                        rowBuf.[0] <- sample2StopFull (applySpread spread (((float (left + x) - p0x) * dx + pyDy) / len2))
+                                                        x <- x + 1
+                                                        let mutable k = 1
+                                                        while x <= dirtyEnd && coverage.[x] >= fullCoverage do
+                                                            rowBuf.[k] <- sample2StopFull (applySpread spread (((float (left + x) - p0x) * dx + pyDy) / len2))
+                                                            x <- x + 1
+                                                            k <- k + 1
+                                                        blendRow (System.Span<uint32>(rowBuf, 0, k)) (px.Slice(offset + runStart, k))
+                                                    else
+                                                        if covered > 0.0 then
+                                                            let tRaw = ((float (left + x) - p0x) * dx + pyDy) / len2
+                                                            let c = sample2StopColor (applySpread spread tRaw)
+                                                            px.[offset + x] <- blendPx (source c covered) px.[offset + x]
+                                                        x <- x + 1)
+                                else
+#endif
                                 coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
                                     if dirtyEnd >= dirtyStart then
                                         let px = fb.Pixels
@@ -1815,6 +2191,87 @@ module Raster =
                             let fx = focusX - float center.X
                             let fy = focusY - float center.Y
                             if fx = 0.0 && fy = 0.0 then
+#if !RBT && !FABLE_COMPILER
+                                if sorted.Length = 2 then
+                                    let fullCoverage = float n
+                                    let a = sorted.[0]
+                                    let b = sorted.[1]
+                                    let o0 = a.Offset
+                                    let o1 = b.Offset
+                                    let dOff = o1 - o0
+                                    let c0 = a.StopColor
+                                    let c1 = b.StopColor
+                                    let isOpaque = c0.A = 255uy && c1.A = 255uy
+                                    let c0r, c0g, c0b = float c0.R, float c0.G, float c0.B
+                                    let c1r, c1g, c1b = float c1.R, float c1.G, float c1.B
+                                    let dR, dG, dB = c1r - c0r, c1g - c0g, c1b - c0b
+                                    let a0 = if isOpaque then 1.0 else float c0.A / 255.0
+                                    let a1 = if isOpaque then 1.0 else float c1.A / 255.0
+                                    let pr0, pg0, pb0 = c0r * a0, c0g * a0, c0b * a0
+                                    let dpr, dpg, dpb = c1r * a1 - pr0, c1g * a1 - pg0, c1b * a1 - pb0
+                                    let da = a1 - a0
+                                    let full0 = source c0 fullCoverage
+                                    let full1 = source c1 fullCoverage
+                                    let inline sample2StopColor (t: float) =
+                                        if t <= o0 then c0
+                                        elif t >= o1 then c1
+                                        else
+                                            let f = if o1 = o0 then 0.0 else (t - o0) / dOff
+                                            if isOpaque then
+                                                let inline toByte (v: float) = byte (max 0.0 (min 255.0 (v + 0.5)))
+                                                Color.rgba (toByte (c0r + dR * f)) (toByte (c0g + dG * f)) (toByte (c0b + dB * f)) 255uy
+                                            else
+                                                let pr = pr0 + dpr * f
+                                                let pg = pg0 + dpg * f
+                                                let pb = pb0 + dpb * f
+                                                let pa = a0 + da * f
+                                                if pa <= 0.0 then Color.rgba 0uy 0uy 0uy 0uy
+                                                else
+                                                    let inline toByte (v: float) = byte (max 0.0 (min 255.0 (v / pa + 0.5)))
+                                                    Color.rgba (toByte pr) (toByte pg) (toByte pb) (byte (max 0.0 (min 255.0 (pa * 255.0 + 0.5))))
+                                    let inline sample2StopFull (t: float) =
+                                        if t <= o0 then full0
+                                        elif t >= o1 then full1
+                                        else
+                                            let c = sample2StopColor t
+                                            if not glyph && isOpaque then Pixel.pack c.B c.G c.R 255uy
+                                            else source c fullCoverage
+                                    let gradScratch = linearGradScratch.Value
+                                    if gradScratch.FullSrc.Length < w then
+                                        gradScratch.FullSrc <- Array.zeroCreate<uint32> w
+                                    let rowBuf = gradScratch.FullSrc
+                                    coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
+                                        if dirtyEnd >= dirtyStart then
+                                            let px = fb.Pixels
+                                            let stride = fb.W
+                                            for y = row to nextRow - 1 do
+                                                let offset = y * stride + left
+                                                let dy = float y - focusY
+                                                let dy2 = dy * dy
+                                                let mutable x = dirtyStart
+                                                while x <= dirtyEnd do
+                                                    let covered = coverage.[x]
+                                                    if covered >= fullCoverage then
+                                                        let runStart = x
+                                                        let dx0 = float (left + x) - focusX
+                                                        rowBuf.[0] <- sample2StopFull (applySpread spread (sqrt (dx0 * dx0 + dy2) / r))
+                                                        x <- x + 1
+                                                        let mutable k = 1
+                                                        while x <= dirtyEnd && coverage.[x] >= fullCoverage do
+                                                            let dx = float (left + x) - focusX
+                                                            rowBuf.[k] <- sample2StopFull (applySpread spread (sqrt (dx * dx + dy2) / r))
+                                                            x <- x + 1
+                                                            k <- k + 1
+                                                        blendRow (System.Span<uint32>(rowBuf, 0, k)) (px.Slice(offset + runStart, k))
+                                                    else
+                                                        if covered > 0.0 then
+                                                            let dx = float (left + x) - focusX
+                                                            let tRaw = sqrt (dx * dx + dy2) / r
+                                                            let c = sample2StopColor (applySpread spread tRaw)
+                                                            px.[offset + x] <- blendPx (source c covered) px.[offset + x]
+                                                        x <- x + 1)
+                                else
+#endif
                                 coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
                                     if dirtyEnd >= dirtyStart then
                                         let px = fb.Pixels
@@ -1874,6 +2331,144 @@ module Raster =
 
     let internal fillGlyphAA fb contours paint samples =
         scanlinePaintAA true fb contours paint samples NonZero
+
+    let private scanlineFillPaintXY (fb: Framebuffer) (xy: float[]) (offsets: int[]) (contourCount: int) (paint: Paint) (fillRule: FillRule) =
+        match paint with
+        | NoPaint -> ()
+        | Solid c when c.A > 0uy ->
+            let src = Pixel.fromColorPremul c
+            let mutable minY = fb.H
+            let mutable maxY = 0
+            for ci = 0 to contourCount - 1 do
+                let pStart = offsets.[ci]
+                let pEnd = offsets.[ci + 1]
+                for pi = pStart to pEnd - 1 do
+                    let iy = int xy.[pi * 2 + 1]
+                    if iy < minY then minY <- iy
+                    if iy > maxY then maxY <- iy
+            let hits = ResizeArray<struct (float * int)>()
+            for row = max 0 minY to min (fb.H - 1) maxY do
+                hits.Clear()
+                let scanY = float row + 0.5
+                for ci = 0 to contourCount - 1 do
+                    let pStart = offsets.[ci]
+                    let pEnd = offsets.[ci + 1]
+                    let mutable pi = pStart
+                    while pi + 1 < pEnd do
+                        let x0 = xy.[pi * 2]
+                        let y0 = xy.[pi * 2 + 1]
+                        let x1 = xy.[(pi + 1) * 2]
+                        let y1 = xy.[(pi + 1) * 2 + 1]
+                        if (y0 <= scanY && y1 > scanY) || (y1 <= scanY && y0 > scanY) then
+                            let t = (scanY - y0) / (y1 - y0)
+                            hits.Add(struct (x0 + t * (x1 - x0), if y0 < y1 then 1 else -1))
+                        pi <- pi + 1
+                sortMaskHits hits
+                let mutable winding = 0
+                let mutable start = 0.0
+                let rowOff = row * fb.W
+                for i = 0 to hits.Count - 1 do
+                    let struct (x, dir) = hits.[i]
+                    if winding = 0 then start <- x
+                    winding <- if fillRule = EvenOdd then 1 - winding else winding + dir
+                    if winding = 0 then
+                        let left = max 0 (int (ceil start))
+                        let right = min (fb.W - 1) (int (floor x))
+                        if left <= right then
+                            if c.A = 255uy then Framebuffer.fill fb (rowOff + left) (right - left + 1) src
+                            else
+                                let px = fb.Pixels
+                                for k = rowOff + left to rowOff + right do
+                                    px.[k] <- blendPx src px.[k]
+        | Solid _ -> ()
+        | _ ->
+            let contours =
+                [ for ci = 0 to contourCount - 1 do
+                    let pStart = offsets.[ci]
+                    let pEnd = offsets.[ci + 1]
+                    yield [ for pi = pStart to pEnd - 1 do yield (xy.[pi * 2], xy.[pi * 2 + 1]) ] ]
+            scanlineFillPaint fb contours paint fillRule
+
+    let private scanlineFillPaintAAXY (fb: Framebuffer) (xy: float[]) (offsets: int[]) (contourCount: int) (paint: Paint) (samples: int) (fillRule: FillRule) =
+        match paint with
+        | NoPaint -> ()
+        | Solid c when c.A > 0uy ->
+            let mutable minX, minY = float fb.W, float fb.H
+            let mutable maxX, maxY = 0., 0.
+            for ci = 0 to contourCount - 1 do
+                let pStart = offsets.[ci]
+                let pEnd = offsets.[ci + 1]
+                for pi = pStart to pEnd - 1 do
+                    let px = xy.[pi * 2]
+                    let py = xy.[pi * 2 + 1]
+                    if px < minX then minX <- px
+                    if py < minY then minY <- py
+                    if px > maxX then maxX <- px
+                    if py > maxY then maxY <- py
+            let left = int (max 0. minX)
+            let top = int (max 0. minY)
+            let w = int (ceil (min (float fb.W) maxX)) - left
+            let h = int (ceil (min (float fb.H) maxY)) - top
+            if w > 0 && h > 0 then
+                let n = max 1 samples
+                let fullCoverage = float n
+                let inline source (col: Color) (covered: float) =
+                    let a = min 1.0 (covered / float n)
+                    Pixel.fromColorPremul { col with A = byte (float col.A * a) }
+                let fullSrc = source c fullCoverage
+                let fullA = Pixel.a fullSrc
+                if fullA > 0uy then
+#if !RBT && !FABLE_COMPILER
+                    let low = System.Numerics.Vector<uint16>(0x00ffus)
+                    let high = System.Numerics.Vector<uint16>(0xff00us)
+                    let bias = System.Numerics.Vector<uint16>(0x0080us)
+                    let inv = System.Numerics.Vector<uint16>(uint16 (255u - (fullSrc >>> 24)))
+                    let sourceVec = System.Numerics.Vector.AsVectorUInt16(System.Numerics.Vector<uint32>(fullSrc))
+#endif
+                    coverageRunsXY left top w (top + h - 1) xy offsets contourCount n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
+                        if dirtyEnd >= dirtyStart then
+                            let px = fb.Pixels
+                            let stride = fb.W
+                            let mutable last = 0.0
+                            let mutable src = 0u
+                            let mutable x = dirtyStart
+                            while x <= dirtyEnd do
+                                let covered = coverage.[x]
+                                if covered >= fullCoverage then
+                                    let runStart = x
+                                    x <- x + 1
+                                    while x <= dirtyEnd && coverage.[x] >= fullCoverage do
+                                        x <- x + 1
+                                    let runLen = x - runStart
+                                    if fullA = 255uy then
+                                        for y = row to nextRow - 1 do
+                                            Framebuffer.fill fb (y * stride + left + runStart) runLen fullSrc
+                                    else
+                                        for y = row to nextRow - 1 do
+                                            let offset = y * stride + left + runStart
+#if !RBT && !FABLE_COMPILER
+                                            blendSpan (px.Slice(offset, runLen)) fullSrc low high bias inv sourceVec
+#else
+                                            for k = 0 to runLen - 1 do
+                                                px.[offset + k] <- blendPx fullSrc px.[offset + k]
+#endif
+                                else
+                                    if covered > 0.0 then
+                                        if covered <> last then
+                                            last <- covered
+                                            src <- source c covered
+                                        for y = row to nextRow - 1 do
+                                            let i = y * stride + left + x
+                                            px.[i] <- blendPx src px.[i]
+                                    x <- x + 1)
+        | Solid _ -> ()
+        | _ ->
+            let contours =
+                [ for ci = 0 to contourCount - 1 do
+                    let pStart = offsets.[ci]
+                    let pEnd = offsets.[ci + 1]
+                    yield [ for pi = pStart to pEnd - 1 do yield (xy.[pi * 2], xy.[pi * 2 + 1]) ] ]
+            scanlineFillPaintAA fb contours paint samples fillRule
 
     // ── Glyph bitmap cache ──
 
@@ -2155,6 +2750,14 @@ module Raster =
     let private glyphBias16_128 = Vector128.Create(0x0080us)
     let private glyphZero128 = Vector128<uint32>.Zero
 
+    let private glyphAlphaMask256 = Vector256.Create(0xFF000000u)
+    let private glyphRbMask256 = Vector256.Create(0x00FF00FFu)
+    let private glyphFullAlpha256 = Vector256.Create(255u)
+    let private glyphLow16_256 = Vector256.Create(0x00FFus)
+    let private glyphHigh16_256 = Vector256.Create(0xFF00us)
+    let private glyphBias16_256 = Vector256.Create(0x0080us)
+    let private glyphZero256 = Vector256<uint32>.Zero
+
     type private GlyphSolidLut =
         { mutable Valid: bool
           mutable ColorKey: uint32
@@ -2164,6 +2767,9 @@ module Raster =
           mutable FullVec: Vector128<uint32>
           mutable FullVec16: Vector128<uint16>
           mutable FullInv16: Vector128<uint16>
+          mutable FullVec256: Vector256<uint32>
+          mutable FullVec16_256: Vector256<uint16>
+          mutable FullInv16_256: Vector256<uint16>
           Table: uint32[] }
 
     let private glyphSolidLut =
@@ -2171,6 +2777,7 @@ module Raster =
             { Valid = false; ColorKey = 0u; RowOffset = 0
               Full = 0u; Fa = 0u
               FullVec = Vector128<uint32>.Zero; FullVec16 = Vector128<uint16>.Zero; FullInv16 = Vector128<uint16>.Zero
+              FullVec256 = Vector256<uint32>.Zero; FullVec16_256 = Vector256<uint16>.Zero; FullInv16_256 = Vector256<uint16>.Zero
               Table = Array.zeroCreate<uint32> 256 })
 
     let private getGlyphSolidLut (color: Color) (rowOffset: int) (opaqueSrc: uint32) : GlyphSolidLut =
@@ -2197,6 +2804,11 @@ module Raster =
             state.FullVec <- fullVec
             state.FullVec16 <- fullVec.AsUInt16()
             state.FullInv16 <- Vector128.Create(uint16 (255u - fa))
+            if X86.Avx2.IsSupported && Vector256.IsHardwareAccelerated then
+                let fullVec256 = Vector256.Create(full)
+                state.FullVec256 <- fullVec256
+                state.FullVec16_256 <- fullVec256.AsUInt16()
+                state.FullInv16_256 <- Vector256.Create(uint16 (255u - fa))
             state.ColorKey <- key
             state.RowOffset <- rowOffset
             state.Valid <- true
@@ -2216,18 +2828,62 @@ module Raster =
             let fullVec = lutState.FullVec
             let fullVec16 = lutState.FullVec16
             let fullInv16 = lutState.FullInv16
-            let useSimd = Vector128.IsHardwareAccelerated && len >= 4
+            let useAvx2 = X86.Avx2.IsSupported && Vector256.IsHardwareAccelerated && len >= 8
+            let useSimd128 = Vector128.IsHardwareAccelerated && len >= 4
+            let fullVec256 = lutState.FullVec256
+            let fullVec16_256 = lutState.FullVec16_256
+            let fullInv16_256 = lutState.FullInv16_256
             for row = max 0 (-top) to min (bmp.H - 1) (fbH - 1 - top) do
                 let maskRow = row * bmp.W + firstCol
                 let dstRow = (top + row) * fbW + left + firstCol
                 let mSpan = System.ReadOnlySpan<byte>(mask, maskRow, len)
                 let dSpan = px.Slice(dstRow, len)
                 let mutable col = 0
-                if useSimd then
-                    let dBlocks = System.Runtime.InteropServices.MemoryMarshal.Cast<uint32, Vector128<uint32>>(dSpan)
+                if useAvx2 then
+                    let dBlocks256 = System.Runtime.InteropServices.MemoryMarshal.Cast<uint32, Vector256<uint32>>(dSpan)
+                    for b = 0 to dBlocks256.Length - 1 do
+                        let off = b * 8
+                        let m8 = System.Runtime.InteropServices.MemoryMarshal.Read<uint64>(mSpan.Slice(off, 8))
+                        if m8 = 0UL then ()
+                        elif m8 = 0xFFFFFFFFFFFFFFFFUL then
+                            if fa = 255u then
+                                dBlocks256.[b] <- fullVec256
+                            elif fa <> 0u then
+                                let d16 = dBlocks256.[b].AsUInt16()
+                                let br = let v = (d16 &&& glyphLow16_256) * fullInv16_256 + glyphBias16_256 in (v + (v >>> 8)) >>> 8
+                                let ga = let v = (d16 >>> 8) * fullInv16_256 + glyphBias16_256 in (v + (v >>> 8)) &&& glyphHigh16_256
+                                dBlocks256.[b] <- (fullVec16_256 + (br ||| ga)).AsUInt32()
+                        else
+                            let s = Vector256.Create(
+                                lut.[int (m8 &&& 0xFFUL)],
+                                lut.[int ((m8 >>> 8) &&& 0xFFUL)],
+                                lut.[int ((m8 >>> 16) &&& 0xFFUL)],
+                                lut.[int ((m8 >>> 24) &&& 0xFFUL)],
+                                lut.[int ((m8 >>> 32) &&& 0xFFUL)],
+                                lut.[int ((m8 >>> 40) &&& 0xFFUL)],
+                                lut.[int ((m8 >>> 48) &&& 0xFFUL)],
+                                lut.[int (m8 >>> 56)])
+                            let alpha = s &&& glyphAlphaMask256
+                            if Vector256.EqualsAll(alpha, glyphAlphaMask256) then
+                                dBlocks256.[b] <- s
+                            elif not (Vector256.EqualsAll(alpha, glyphZero256)) then
+                                let d = dBlocks256.[b]
+                                let inv = glyphFullAlpha256 - (s >>> 24)
+                                let inv16 = (inv ||| (inv <<< 16)).AsUInt16()
+                                let inline scale (pair: Vector256<uint32>) =
+                                    let biased = pair.AsUInt16() * inv16 + glyphBias16_256
+                                    ((biased + (biased >>> 8)) >>> 8).AsUInt32()
+                                let rb = (s &&& glyphRbMask256) + scale (d &&& glyphRbMask256)
+                                let ag = ((s >>> 8) &&& glyphRbMask256) + scale ((d >>> 8) &&& glyphRbMask256)
+                                let hidden = Vector256.Equals(alpha, glyphZero256)
+                                dBlocks256.[b] <- Vector256.ConditionalSelect(hidden, d, rb ||| (ag <<< 8))
+                    col <- dBlocks256.Length * 8
+                if useSimd128 && len - col >= 4 then
+                    let mTail = mSpan.Slice(col)
+                    let dBlocks = System.Runtime.InteropServices.MemoryMarshal.Cast<uint32, Vector128<uint32>>(dSpan.Slice(col))
                     for b = 0 to dBlocks.Length - 1 do
                         let off = b * 4
-                        let m4 = System.Runtime.InteropServices.MemoryMarshal.Read<uint32>(mSpan.Slice(off, 4))
+                        let m4 = System.Runtime.InteropServices.MemoryMarshal.Read<uint32>(mTail.Slice(off, 4))
                         if m4 = 0u then ()
                         elif m4 = 0xFFFFFFFFu then
                             if fa = 255u then
@@ -2257,7 +2913,7 @@ module Raster =
                                 let ag = ((s >>> 8) &&& glyphRbMask128) + scale ((d >>> 8) &&& glyphRbMask128)
                                 let hidden = Vector128.Equals(alpha, glyphZero128)
                                 dBlocks.[b] <- Vector128.ConditionalSelect(hidden, d, rb ||| (ag <<< 8))
-                    col <- dBlocks.Length * 4
+                    col <- col + dBlocks.Length * 4
                 while col < len do
                     let a = int mSpan.[col]
                     if a <> 0 then
@@ -2605,6 +3261,192 @@ module Raster =
                 result.Add(Close)
 
             Seq.toList result
+
+    /// Expand a stroke contour directly into flat interleaved XY coordinates (closed contour),
+    /// returning the number of points appended to outXY (0 when degenerate).
+    let private buildStrokeOutlineXY (pts: (float * float) list) (closed: bool) (style: StrokeStyle) (outXY: ResizeArray<float>) : int =
+        let points = Array.ofList pts
+        let closed = closed && points.Length > 3
+        let arr =
+            if closed then
+                let x0, y0 = points.[0]
+                let x1, y1 = points.[1]
+                let midpoint = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+                Array.init (points.Length + 1) (fun i ->
+                    if i = 0 || i = points.Length then midpoint
+                    else points.[i])
+            else points
+        let n = arr.Length
+        let cap = if closed then Butt else style.Cap
+        if n < 2 then 0
+        else
+            let startCount = outXY.Count
+            let hw = float style.Width / 2.0
+            let pi = System.Math.PI
+            let inline normalize dx dy =
+                let len = sqrt (dx * dx + dy * dy)
+                if len < 0.0001 then (0.0, 0.0) else (dx / len, dy / len)
+            let dirs = Array.init (n - 1) (fun i ->
+                let (x0, y0) = arr.[i]
+                let (x1, y1) = arr.[i + 1]
+                normalize (x1 - x0) (y1 - y0))
+            let perps = dirs |> Array.map (fun (dx, dy) -> (-dy, dx))
+            let left = ResizeArray<float * float>(n * 2)
+            let right = ResizeArray<float * float>(n * 2)
+            let (px0, py0) = perps.[0]
+            let (ax, ay) = arr.[0]
+            left.Add(ax + px0 * hw, ay + py0 * hw)
+            right.Add(ax - px0 * hw, ay - py0 * hw)
+            for i = 1 to n - 2 do
+                let (ix, iy) = arr.[i]
+                let (p0x, p0y) = perps.[i - 1]
+                let (p1x, p1y) = perps.[i]
+                let lp0x, lp0y = ix + p0x * hw, iy + p0y * hw
+                let lp1x, lp1y = ix + p1x * hw, iy + p1y * hw
+                let rp0x, rp0y = ix - p0x * hw, iy - p0y * hw
+                let rp1x, rp1y = ix - p1x * hw, iy - p1y * hw
+                match style.Join with
+                | Bevel ->
+                    left.Add(lp0x, lp0y)
+                    left.Add(lp1x, lp1y)
+                    right.Add(rp0x, rp0y)
+                    right.Add(rp1x, rp1y)
+                | Miter ->
+                    let (d0x, d0y) = dirs.[i - 1]
+                    let (d1x, d1y) = dirs.[i]
+                    let cross = d0x * d1y - d0y * d1x
+                    if abs cross < 0.0001 then
+                        left.Add(lp1x, lp1y)
+                        right.Add(rp1x, rp1y)
+                    else
+                        let miterLimit = style.MiterLimit
+                        let sinHalf = abs cross / 2.0
+                        let miterLen = if sinHalf < 0.0001 then miterLimit + 1.0 else 1.0 / sinHalf
+                        if miterLen > miterLimit then
+                            left.Add(lp0x, lp0y)
+                            left.Add(lp1x, lp1y)
+                            right.Add(rp0x, rp0y)
+                            right.Add(rp1x, rp1y)
+                        else
+                            let t_den = d0x * d1y - d0y * d1x
+                            let t = ((lp1x - lp0x) * d1y - (lp1y - lp0y) * d1x) / t_den
+                            left.Add(lp0x + d0x * t, lp0y + d0y * t)
+                            let tr = ((rp1x - rp0x) * d1y - (rp1y - rp0y) * d1x) / t_den
+                            right.Add(rp0x + d0x * tr, rp0y + d0y * tr)
+                | RoundJoin ->
+                    let angle0 = atan2 p0y p0x
+                    let angle1 = atan2 p1y p1x
+                    let mutable da = angle1 - angle0
+                    if da > pi then da <- da - 2.0 * pi
+                    elif da < -pi then da <- da + 2.0 * pi
+                    let steps = max 2 (int (abs da / 0.3) + 1)
+                    for s = 0 to steps do
+                        let a = angle0 + da * (float s / float steps)
+                        left.Add(ix + cos a * hw, iy + sin a * hw)
+                    let rAngle0 = atan2 (-p0y) (-p0x)
+                    let rAngle1 = atan2 (-p1y) (-p1x)
+                    let mutable rda = rAngle1 - rAngle0
+                    if rda > pi then rda <- rda - 2.0 * pi
+                    elif rda < -pi then rda <- rda + 2.0 * pi
+                    for s = 0 to steps do
+                        let a = rAngle0 + rda * (float s / float steps)
+                        right.Add(ix + cos a * hw, iy + sin a * hw)
+            let (pxN, pyN) = perps.[n - 2]
+            let (lx, ly) = arr.[n - 1]
+            left.Add(lx + pxN * hw, ly + pyN * hw)
+            right.Add(lx - pxN * hw, ly - pyN * hw)
+            let inline emitXY x y =
+                outXY.Add x
+                outXY.Add y
+            let firstX, firstY = left.[0]
+            for i = 0 to left.Count - 1 do
+                let x, y = left.[i]
+                emitXY x y
+            let (ex, ey) = arr.[n - 1]
+            let (edx, edy) = dirs.[n - 2]
+            match cap with
+            | Butt ->
+                let rx, ry = right.[right.Count - 1]
+                emitXY rx ry
+            | Square ->
+                let capX = ex + edx * hw
+                let capY = ey + edy * hw
+                let (lpx, lpy) = perps.[n - 2]
+                emitXY (capX + lpx * hw) (capY + lpy * hw)
+                emitXY (capX - lpx * hw) (capY - lpy * hw)
+                let rx, ry = right.[right.Count - 1]
+                emitXY rx ry
+            | Round ->
+                let startAngle = atan2 (snd perps.[n - 2]) (fst perps.[n - 2])
+                let steps = max 4 (int (pi / 0.3) + 1)
+                for s = 1 to steps do
+                    let a = startAngle - pi * (float s / float steps)
+                    emitXY (ex + cos a * hw) (ey + sin a * hw)
+            for i = right.Count - 1 downto 0 do
+                let x, y = right.[i]
+                emitXY x y
+            let (sx, sy) = arr.[0]
+            let (sdx, sdy) = dirs.[0]
+            match cap with
+            | Butt ->
+                emitXY firstX firstY
+            | Square ->
+                let capX = sx - sdx * hw
+                let capY = sy - sdy * hw
+                let (spx, spy) = perps.[0]
+                emitXY (capX - spx * hw) (capY - spy * hw)
+                emitXY (capX + spx * hw) (capY + spy * hw)
+                emitXY firstX firstY
+            | Round ->
+                let startAngle = atan2 (-(snd perps.[0])) (-(fst perps.[0]))
+                let steps = max 4 (int (pi / 0.3) + 1)
+                for s = 1 to steps - 1 do
+                    let a = startAngle - pi * (float s / float steps)
+                    emitXY (sx + cos a * hw) (sy + sin a * hw)
+                emitXY firstX firstY
+            (outXY.Count - startCount) / 2
+
+    /// Expand a stroke directly to a closed flat contour (no intermediate PathSeg list or double flattenPath).
+    let expandStrokeContours (pts: (float * float) list) (closed: bool) (style: StrokeStyle) : (float * float) list =
+        let xy = ResizeArray<float>()
+        let count = buildStrokeOutlineXY pts closed style xy
+        if count <= 0 then []
+        else [ for i = 0 to count - 1 do yield (xy.[i * 2], xy.[i * 2 + 1]) ]
+
+    let private strokeContourScratch =
+#if !RBT && !FABLE_COMPILER
+        new System.Threading.ThreadLocal<ResizeArray<float> * ResizeArray<int>>(fun () ->
+            ResizeArray<float>(128), ResizeArray<int>(16))
+#else
+        ()
+#endif
+
+    let private fillExpandedStroke (fb: Framebuffer) (pts: (float * float) list) (closed: bool) (style: StrokeStyle) (aaSamples: int) =
+#if !RBT && !FABLE_COMPILER
+        let xy, offs = strokeContourScratch.Value
+        xy.Clear()
+        offs.Clear()
+        let count = buildStrokeOutlineXY pts closed style xy
+        if count > 1 then
+            offs.Add 0
+            offs.Add count
+            let xyArr = xy.ToArray()
+            let offArr = offs.ToArray()
+            if aaSamples > 0 then
+                scanlineFillPaintAAXY fb xyArr offArr 1 style.Paint aaSamples EvenOdd
+            else
+                scanlineFillPaintXY fb xyArr offArr 1 style.Paint EvenOdd
+#else
+        let xy = ResizeArray<float>()
+        let count = buildStrokeOutlineXY pts closed style xy
+        if count > 1 then
+            let xyArr = xy.ToArray()
+            let offArr = [| 0; count |]
+            if aaSamples > 0 then
+                scanlineFillPaintAAXY fb xyArr offArr 1 style.Paint aaSamples EvenOdd
+            else
+                scanlineFillPaintXY fb xyArr offArr 1 style.Paint EvenOdd
+#endif
 
     // ── Opacity helper ──
 
@@ -3240,6 +4082,15 @@ module Raster =
         let scale = sqrt (m.M11 * m.M11 + m.M12 * m.M12)
         flattenPathWith point scale (transformArc m) segs
 
+    /// flattenStrokePath (List.map (transformPathSeg m) segs), without the
+    /// intermediate transformed PathSeg list.
+    let private flattenTransformedStrokePath (m: Matrix3x2) (segs: PathSeg list) =
+        let point (p: Vec2) =
+            let x, y = float p.X, float p.Y
+            struct (m.M11 * x + m.M21 * y + m.DX, m.M12 * x + m.M22 * y + m.DY)
+        let scale = sqrt (m.M11 * m.M11 + m.M12 * m.M12)
+        flattenStrokePathWith point scale (transformArc m) segs
+
     let translatePathSeg (dx: float) (dy: float) (seg: PathSeg) =
         let tf (v: Vec2) = vec2 (float v.X + dx) (float v.Y + dy)
         match seg with
@@ -3856,6 +4707,7 @@ module Raster =
 #endif
             let mutable runVisible = true
             let mutable hasBBox = false
+            let mutable allInside = false
             let mutable bLeft = 0.0
             let mutable bRight = 0.0
             let mutable bTop = 0.0
@@ -3889,6 +4741,7 @@ module Raster =
                         runVisible <- false
                     else
                         hasBBox <- true
+                        allInside <- topMin >= 0.0 && botMax <= fbHf && leftMin >= 0.0 && rightMax <= fbWf
                         bLeft <- bl
                         bRight <- br
                         bTop <- bt
@@ -3906,15 +4759,17 @@ module Raster =
                 let px = fb.Pixels
                 let mutable missIdx = -1
                 let mutable i = 0
-                while missIdx < 0 && i < count do
-                    let g = glyphs.[i]
-                    let wx = oxDx + g.X
-                    let wy = oyDy + g.Y
-                    if not (hasBBox && (wy - bBot <= 0.0 || wy - bTop >= fbHf || wx + bRight <= 0.0 || wx + bLeft >= fbWf)) then
+                if allInside then
+                    while missIdx < 0 && i < count do
+                        let g = glyphs.[i]
+                        let wx = oxDx + g.X
+                        let wy = oyDy + g.Y
                         let dstX = int (floor wx)
                         let dstY = int (floor wy)
-                        let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
-                        let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
+                        let fracX = wx - float dstX
+                        let fracY = wy - float dstY
+                        let subX = if fracX >= 0.0 then int (fracX * 4.0) |> min 3 else 0
+                        let subY = if fracY >= 0.0 then int (fracY * 4.0) |> min 3 else 0
                         let key = { FontHash = fontHash; GlyphId = g.GlyphId; Ppem = ppem; SubX = subX; SubY = subY; AaSamples = cacheSamples }
                         let entry = slots.[glyphL1Slot key]
                         if entry.Valid && entry.Key = key then
@@ -3931,7 +4786,36 @@ module Raster =
                             | None -> ()
                         else
                             missIdx <- i
-                    if missIdx < 0 then i <- i + 1
+                        if missIdx < 0 then i <- i + 1
+                else
+                    while missIdx < 0 && i < count do
+                        let g = glyphs.[i]
+                        let wx = oxDx + g.X
+                        let wy = oyDy + g.Y
+                        if not (hasBBox && (wy - bBot <= 0.0 || wy - bTop >= fbHf || wx + bRight <= 0.0 || wx + bLeft >= fbWf)) then
+                            let dstX = int (floor wx)
+                            let dstY = int (floor wy)
+                            let fracX = wx - float dstX
+                            let fracY = wy - float dstY
+                            let subX = if fracX >= 0.0 then int (fracX * 4.0) |> min 3 else 0
+                            let subY = if fracY >= 0.0 then int (fracY * 4.0) |> min 3 else 0
+                            let key = { FontHash = fontHash; GlyphId = g.GlyphId; Ppem = ppem; SubX = subX; SubY = subY; AaSamples = cacheSamples }
+                            let entry = slots.[glyphL1Slot key]
+                            if entry.Valid && entry.Key = key then
+                                match entry.Bmp with
+#if !FABLE_COMPILER
+                                | Some bmp ->
+                                    if isSolid then blitGlyphSolidPreparedLut px fbW fbH bmp dstX dstY (ensureSolidLut ())
+                                    else blitGlyphPaint fb bmp dstX dstY paint'
+#else
+                                | Some bmp ->
+                                    if isSolid then blitGlyphSolidPrepared px fbW fbH bmp dstX dstY solidRowOffset solidColor solidOpaqueSrc
+                                    else blitGlyphPaint fb bmp dstX dstY paint'
+#endif
+                                | None -> ()
+                            else
+                                missIdx <- i
+                        if missIdx < 0 then i <- i + 1
                 if missIdx >= 0 then
                     let rem = count - missIdx
                     let sc = ensureGlyphRunScratch rem
@@ -3952,8 +4836,10 @@ module Raster =
                         else
                             let dstX = int (floor wx)
                             let dstY = int (floor wy)
-                            let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
-                            let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
+                            let fracX = wx - float dstX
+                            let fracY = wy - float dstY
+                            let subX = if fracX >= 0.0 then int (fracX * 4.0) |> min 3 else 0
+                            let subY = if fracY >= 0.0 then int (fracY * 4.0) |> min 3 else 0
                             dstXs.[k] <- dstX
                             dstYs.[k] <- dstY
                             subXs.[k] <- subX
@@ -4203,8 +5089,10 @@ module Raster =
                 if not (hasBBox && (wy - bBot <= 0.0 || wy - bTop >= fbHf || wx + bRight <= 0.0 || wx + bLeft >= fbWf)) then
                     let dstX = int (floor wx)
                     let dstY = int (floor wy)
-                    let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
-                    let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
+                    let fracX = wx - float dstX
+                    let fracY = wy - float dstY
+                    let subX = if fracX >= 0.0 then int (fracX * 4.0) |> min 3 else 0
+                    let subY = if fracY >= 0.0 then int (fracY * 4.0) |> min 3 else 0
                     let gid = int idsSpan.[i]
                     let key = { FontHash = fontHash; GlyphId = gid; Ppem = ppem; SubX = subX; SubY = subY; AaSamples = cacheSamples }
                     let entry = slots.[glyphL1Slot key]
@@ -4248,8 +5136,10 @@ module Raster =
                     else
                         let dstX = int (floor wx)
                         let dstY = int (floor wy)
-                        let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
-                        let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
+                        let fracX = wx - float dstX
+                        let fracY = wy - float dstY
+                        let subX = if fracX >= 0.0 then int (fracX * 4.0) |> min 3 else 0
+                        let subY = if fracY >= 0.0 then int (fracY * 4.0) |> min 3 else 0
                         let gid = int idsSpan.[idx]
                         dstXs.[k] <- dstX
                         dstYs.[k] <- dstY
@@ -5410,7 +6300,8 @@ module Raster =
         | Group (xform, _, cmds) ->
             let combined = Matrix3x2.multiply xform m
             cmds |> List.forall (addBounds bounds combined)
-        | FillRect (r, _) | FillRoundedRect (r, _, _) | FillRoundedRect4 (r, _, _, _, _, _) | DrawImage (_, _, r, _) when m.M12 = 0.0 && m.M21 = 0.0 ->
+        | FillRect (r, _) | FillRoundedRect (r, _, _) | FillRoundedRect4 (r, _, _, _, _, _)
+        | DrawImage (_, _, r, _) | DrawImageReduced (_, _, r, _) when m.M12 = 0.0 && m.M21 = 0.0 ->
             let p, _, q, _ = transformRect m r
             small m.DX && small m.DY && small (float r.Pos.X) && small (float r.Pos.Y)
             && small (float r.Size.X) && small (float r.Size.Y)
@@ -5771,14 +6662,14 @@ module Raster =
         | StrokePath (segs, style) ->
             let style' = strokeStyleInDeviceSpace m style
             if segsIntersectsViewport fb m segs (strokePad style') then
-                let segs' = segs |> List.map (transformPathSeg m)
-                let contours = flattenStrokePath segs'
+                let contours = flattenTransformedStrokePath m segs
+                let hasDash = not style'.DashArray.IsEmpty
+                let dashFloats = if hasDash then style'.DashArray |> List.map float else []
+                let dashOffset = float style'.DashOffset
                 for contour, closed in contours do
-                    let dashed = strokeDashes contour closed (style'.DashArray |> List.map float) (float style'.DashOffset)
+                    let dashed = if hasDash then strokeDashes contour closed dashFloats dashOffset else [ (contour, closed) ]
                     for sub, subClosed in dashed do
-                        let outline = expandStroke sub subClosed style'
-                        let outlineContours = flattenPath outline
-                        scanlineFillPaint fb outlineContours style'.Paint EvenOdd
+                        fillExpandedStroke fb sub subClosed style' 0
         | FillRoundedRect (r, cr, c) ->
             if rectIntersectsViewport fb m r 1.0 then
                 let isPureTranslate = m.M12 = 0.0 && m.M21 = 0.0 && m.M11 = 1.0 && m.M22 = 1.0
@@ -5791,12 +6682,9 @@ module Raster =
         | StrokeRoundedRect (r, cr, style) ->
             let style' = strokeStyleInDeviceSpace m style
             if rectIntersectsViewport fb m r (strokePad style') then
-                let path = roundedRectPath r cr |> List.map (transformPathSeg m)
-                let contours = flattenStrokePath path
+                let contours = flattenTransformedStrokePath m (roundedRectPath r cr)
                 for contour, closed in contours do
-                    let outline = expandStroke contour closed style'
-                    let outlineContours = flattenPath outline
-                    scanlineFillPaint fb outlineContours style'.Paint EvenOdd
+                    fillExpandedStroke fb contour closed style' 0
         | FillRoundedRect4 (r, tl, tr, br, bl, c) ->
             if rectIntersectsViewport fb m r 1.0 then
                 let isPureTranslate = m.M12 = 0.0 && m.M21 = 0.0 && m.M11 = 1.0 && m.M22 = 1.0
@@ -5809,16 +6697,21 @@ module Raster =
         | StrokeRoundedRect4 (r, tl, tr, br, bl, style) ->
             let style' = strokeStyleInDeviceSpace m style
             if rectIntersectsViewport fb m r (strokePad style') then
-                let path = roundedRectPath4 r tl tr br bl |> List.map (transformPathSeg m)
-                let contours = flattenStrokePath path
+                let contours = flattenTransformedStrokePath m (roundedRectPath4 r tl tr br bl)
                 for contour, closed in contours do
-                    let outline = expandStroke contour closed style'
-                    let outlineContours = flattenPath outline
-                    scanlineFillPaint fb outlineContours style'.Paint EvenOdd
+                    fillExpandedStroke fb contour closed style' 0
         | DrawImageReduced (src, srcRect, dstRect, smooth) ->
             if rectIntersectsViewport fb m dstRect 1.0 then
-                let filtered, filteredRect = ImageReduction.prepare src srcRect dstRect m
-                dispatchWithTransform fb m (DrawImage (filtered, filteredRect, dstRect, smooth))
+                if smooth then
+#if !RBT && !FABLE_COMPILER
+                    let filtered, filteredRect, outDst, outSmooth = getReducedImageCached src srcRect dstRect m
+                    dispatchWithTransform fb m (DrawImage (filtered, filteredRect, outDst, outSmooth))
+#else
+                    let filtered, filteredRect = ImageReduction.prepare src srcRect dstRect m
+                    dispatchWithTransform fb m (DrawImage (filtered, filteredRect, dstRect, smooth))
+#endif
+                else
+                    dispatchWithTransform fb m (DrawImage (src, srcRect, dstRect, false))
         | DrawImage (src, srcRect, dstRect, smooth) ->
             let determinant = m.M11 * m.M22 - m.M12 * m.M21
             let dx, dy = float dstRect.Pos.X, float dstRect.Pos.Y
@@ -6152,16 +7045,20 @@ module Raster =
             let style' = strokeStyleInDeviceSpace m style
             if segsIntersectsViewport fb m segs (strokePad style') then
                 let paint' = transformPaint m paint
-                let segs' = segs |> List.map (transformPathSeg m)
-                let contours = flattenStrokePath segs'
-                let allOutline = ResizeArray<PathSeg>()
+                let contours = flattenTransformedStrokePath m segs
+                let hasDash = not style'.DashArray.IsEmpty
+                let dashFloats = if hasDash then style'.DashArray |> List.map float else []
+                let dashOffset = float style'.DashOffset
+                let allXY = ResizeArray<float>()
+                let allOffs = ResizeArray<int>()
+                allOffs.Add 0
                 for contour, closed in contours do
-                    let dashed = strokeDashes contour closed (style'.DashArray |> List.map float) (float style'.DashOffset)
+                    let dashed = if hasDash then strokeDashes contour closed dashFloats dashOffset else [ (contour, closed) ]
                     for sub, subClosed in dashed do
-                        let outline = expandStroke sub subClosed style'
-                        allOutline.AddRange(outline)
-                let outlineContours = flattenPath (Seq.toList allOutline)
-                scanlineFillPaint fb outlineContours paint' fillRule
+                        if buildStrokeOutlineXY sub subClosed style' allXY > 0 then
+                            allOffs.Add(allXY.Count / 2)
+                if allOffs.Count > 1 then
+                    scanlineFillPaintXY fb (allXY.ToArray()) (allOffs.ToArray()) (allOffs.Count - 1) paint' fillRule
         | SaveRestore cmds ->
             let tmp = getTempFb fb.W fb.H
             cmds |> List.iter (dispatchWithTransform tmp m)
@@ -6253,20 +7150,14 @@ module Raster =
             | StrokePath (segs, style) ->
                 let style' = strokeStyleInDeviceSpace m style
                 if segsIntersectsViewport fb m segs (strokePad style') then
-                    let isIdentity = m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0 && m.DX = 0.0 && m.DY = 0.0
-                    let segs' = if isIdentity then segs else segs |> List.map (transformPathSeg m)
-                    let contours = flattenStrokePath segs'
+                    let contours = flattenTransformedStrokePath m segs
                     let hasDash = not style'.DashArray.IsEmpty
                     let dashFloats = if hasDash then style'.DashArray |> List.map float else []
                     let dashOffset = float style'.DashOffset
                     for contour, closed in contours do
                         let dashed = if hasDash then strokeDashes contour closed dashFloats dashOffset else [ (contour, closed) ]
                         for sub, subClosed in dashed do
-                            let outline = expandStroke sub subClosed style'
-                            let outlineContours = flattenPath outline
-                            match style'.Paint with
-                            | Solid c -> scanlineFillAA fb outlineContours c aaSamples EvenOdd
-                            | _ -> scanlineFillPaintAA fb outlineContours style'.Paint aaSamples EvenOdd
+                            fillExpandedStroke fb sub subClosed style' aaSamples
             | FillRoundedRect (r, cr, c) ->
                 if rectIntersectsViewport fb m r 1.0 then
                     let isPureTranslate = m.M12 = 0.0 && m.M21 = 0.0 && m.M11 = 1.0 && m.M22 = 1.0
@@ -6279,14 +7170,9 @@ module Raster =
             | StrokeRoundedRect (r, cr, style) ->
                 let style' = strokeStyleInDeviceSpace m style
                 if rectIntersectsViewport fb m r (strokePad style') then
-                    let path = roundedRectPath r cr |> List.map (transformPathSeg m)
-                    let contours = flattenStrokePath path
+                    let contours = flattenTransformedStrokePath m (roundedRectPath r cr)
                     for contour, closed in contours do
-                        let outline = expandStroke contour closed style'
-                        let outlineContours = flattenPath outline
-                        match style'.Paint with
-                        | Solid c -> scanlineFillAA fb outlineContours c aaSamples EvenOdd
-                        | _ -> scanlineFillPaintAA fb outlineContours style'.Paint aaSamples EvenOdd
+                        fillExpandedStroke fb contour closed style' aaSamples
             | FillRoundedRect4 (r, tl, tr, br, bl, c) ->
                 if rectIntersectsViewport fb m r 1.0 then
                     let isPureTranslate = m.M12 = 0.0 && m.M21 = 0.0 && m.M11 = 1.0 && m.M22 = 1.0
@@ -6299,14 +7185,9 @@ module Raster =
             | StrokeRoundedRect4 (r, tl, tr, br, bl, style) ->
                 let style' = strokeStyleInDeviceSpace m style
                 if rectIntersectsViewport fb m r (strokePad style') then
-                    let path = roundedRectPath4 r tl tr br bl |> List.map (transformPathSeg m)
-                    let contours = flattenStrokePath path
+                    let contours = flattenTransformedStrokePath m (roundedRectPath4 r tl tr br bl)
                     for contour, closed in contours do
-                        let outline = expandStroke contour closed style'
-                        let outlineContours = flattenPath outline
-                        match style'.Paint with
-                        | Solid c -> scanlineFillAA fb outlineContours c aaSamples EvenOdd
-                        | _ -> scanlineFillPaintAA fb outlineContours style'.Paint aaSamples EvenOdd
+                        fillExpandedStroke fb contour closed style' aaSamples
             | Clip (clipSegs, fillRule, cmds) ->
                 let clipSegs' = if isIdentity m then clipSegs else clipSegs |> List.map (transformPathSeg m)
                 match tryRectClip clipSegs' with
@@ -6524,16 +7405,20 @@ module Raster =
                 let style' = strokeStyleInDeviceSpace m style
                 if segsIntersectsViewport fb m segs (strokePad style') then
                     let paint' = transformPaint m paint
-                    let segs' = segs |> List.map (transformPathSeg m)
-                    let contours = flattenStrokePath segs'
-                    let allOutline = ResizeArray<PathSeg>()
+                    let contours = flattenTransformedStrokePath m segs
+                    let hasDash = not style'.DashArray.IsEmpty
+                    let dashFloats = if hasDash then style'.DashArray |> List.map float else []
+                    let dashOffset = float style'.DashOffset
+                    let allXY = ResizeArray<float>()
+                    let allOffs = ResizeArray<int>()
+                    allOffs.Add 0
                     for contour, closed in contours do
-                        let dashed = strokeDashes contour closed (style'.DashArray |> List.map float) (float style'.DashOffset)
+                        let dashed = if hasDash then strokeDashes contour closed dashFloats dashOffset else [ (contour, closed) ]
                         for sub, subClosed in dashed do
-                            let outline = expandStroke sub subClosed style'
-                            allOutline.AddRange(outline)
-                    let outlineContours = flattenPath (Seq.toList allOutline)
-                    scanlineFillPaintAA fb outlineContours paint' aaSamples fillRule
+                            if buildStrokeOutlineXY sub subClosed style' allXY > 0 then
+                                allOffs.Add(allXY.Count / 2)
+                    if allOffs.Count > 1 then
+                        scanlineFillPaintAAXY fb (allXY.ToArray()) (allOffs.ToArray()) (allOffs.Count - 1) paint' aaSamples fillRule
             | SaveRestore cmds ->
                 let tmp = getTempFb fb.W fb.H
                 cmds |> List.iter (dispatchWithTransformAA tmp m aaSamples)
@@ -8004,7 +8889,82 @@ module Raster =
                             if not (tryCollectDynamicDirty targetW targetH blurPad retainedXform m scrollDx scrollDy retainedScrollCmds body dynDirty) then
                                 false
                             else
-                                // Build disjoint strip dirty rects (including opposite-edge blurPad strip when blurPad > 0).
+                                // Build disjoint strip dirty rects (including opposite-edge blurPad strip only when
+                                // a BoxShadow or Filtered(Blur|DropShadow) actually intersects that edge strip).
+                                let rec blurEffectIntersectsStrip (bm: Matrix3x2) (sx0: float) (sy0: float) (sx1: float) (sy1: float) (cmds: Cmd list) : bool =
+                                    let mutable hit = false
+                                    let mutable cur = cmds
+                                    while not hit && not cur.IsEmpty do
+                                        let c = cur.Head
+                                        cur <- cur.Tail
+                                        match c with
+                                        | BoxShadow (_, _, _, blurRadius, _, _, _, _) ->
+                                            if blurRadius > 0 then
+                                                let bounds = [| infinity; infinity; -infinity; -infinity |]
+                                                if not (addBounds bounds bm c) then hit <- true
+                                                elif bounds.[2] > sx0 && bounds.[0] < sx1 && bounds.[3] > sy0 && bounds.[1] < sy1 then hit <- true
+                                        | Filtered (filters, inner) ->
+                                            let mutable filterPad = 0
+                                            let mutable hasSpatial = false
+                                            for f in filters do
+                                                match f with
+                                                | Blur r when r > 0 ->
+                                                    hasSpatial <- true
+                                                    filterPad <- filterPad + r * 3
+                                                | DropShadow (ox, oy, r, _) ->
+                                                    let off = int (ceil (max (abs ox) (abs oy)))
+                                                    if r > 0 || off > 0 then
+                                                        hasSpatial <- true
+                                                        filterPad <- filterPad + off + max 0 r * 3
+                                                | _ -> ()
+                                            if hasSpatial then
+                                                let bounds = [| infinity; infinity; -infinity; -infinity |]
+                                                if inner.IsEmpty || not (inner |> List.forall (addBounds bounds bm)) then hit <- true
+                                                else
+                                                    let p = float filterPad + 1.0
+                                                    if bounds.[2] + p > sx0 && bounds.[0] - p < sx1 && bounds.[3] + p > sy0 && bounds.[1] - p < sy1 then
+                                                        hit <- true
+                                            elif blurEffectIntersectsStrip bm sx0 sy0 sx1 sy1 inner then
+                                                hit <- true
+                                        | Clip (segs, _, inner) ->
+                                            let mutable clipMiss = false
+                                            match trySegsLocalBounds segs with
+                                            | ValueSome (struct (lx0, ly0, lx1, ly1)) when lx0 <= lx1 && ly0 <= ly1 ->
+                                                let x00 = bm.M11 * lx0 + bm.M21 * ly0 + bm.DX
+                                                let y00 = bm.M12 * lx0 + bm.M22 * ly0 + bm.DY
+                                                let x10 = bm.M11 * lx1 + bm.M21 * ly0 + bm.DX
+                                                let y10 = bm.M12 * lx1 + bm.M22 * ly0 + bm.DY
+                                                let x01 = bm.M11 * lx0 + bm.M21 * ly1 + bm.DX
+                                                let y01 = bm.M12 * lx0 + bm.M22 * ly1 + bm.DY
+                                                let x11 = bm.M11 * lx1 + bm.M21 * ly1 + bm.DX
+                                                let y11 = bm.M12 * lx1 + bm.M22 * ly1 + bm.DY
+                                                let cminX = min (min x00 x10) (min x01 x11) - 1.0
+                                                let cmaxX = max (max x00 x10) (max x01 x11) + 1.0
+                                                let cminY = min (min y00 y10) (min y01 y11) - 1.0
+                                                let cmaxY = max (max y00 y10) (max y01 y11) + 1.0
+                                                if cmaxX <= sx0 || cminX >= sx1 || cmaxY <= sy0 || cminY >= sy1 then clipMiss <- true
+                                            | _ -> ()
+                                            if not clipMiss && blurEffectIntersectsStrip bm sx0 sy0 sx1 sy1 inner then hit <- true
+                                        | Group (gm, _, inner) ->
+                                            if blurEffectIntersectsStrip (Matrix3x2.multiply gm bm) sx0 sy0 sx1 sy1 inner then hit <- true
+                                        | SaveRestore inner
+                                        | AntiAlias (_, inner)
+                                        | Blend (_, inner)
+                                        | WithShape (_, inner) ->
+                                            if blurEffectIntersectsStrip bm sx0 sy0 sx1 sy1 inner then hit <- true
+                                        | Mask (maskCmds, inner) ->
+                                            if blurEffectIntersectsStrip bm sx0 sy0 sx1 sy1 maskCmds
+                                               || blurEffectIntersectsStrip bm sx0 sy0 sx1 sy1 inner then hit <- true
+                                        | TransparencyGroup (_, _, _, _, mask, inner)
+                                        | ColorManagedGroup (_, _, _, _, _, mask, inner)
+                                        | ColorManagedGroup4 (_, _, _, _, _, mask, inner) ->
+                                            if blurEffectIntersectsStrip bm sx0 sy0 sx1 sy1 inner
+                                               || (match mask with Some mc -> blurEffectIntersectsStrip bm sx0 sy0 sx1 sy1 mc | None -> false) then
+                                                hit <- true
+                                        | Components4 (a, b) ->
+                                            if blurEffectIntersectsStrip bm sx0 sy0 sx1 sy1 [a; b] then hit <- true
+                                        | _ -> ()
+                                    hit
                                 let mutable topCoveredEnd = 0
                                 let mutable botCoveredStart = targetH
                                 let dirty = ResizeArray<DirtyRect>(4 + dynDirty.Count)
@@ -8014,27 +8974,33 @@ module Raster =
                                     botCoveredStart <- b0
                                     if blurPad > 0 then
                                         let t1 = min targetH blurPad
-                                        dirty.Add { X0 = 0; Y0 = 0; X1 = targetW; Y1 = t1 }
-                                        topCoveredEnd <- t1
+                                        if blurEffectIntersectsStrip m 0.0 0.0 (float targetW) (float t1) body then
+                                            dirty.Add { X0 = 0; Y0 = 0; X1 = targetW; Y1 = t1 }
+                                            topCoveredEnd <- t1
                                 elif scrollDy > 0 then
                                     let t1 = min targetH (scrollDy + blurPad)
                                     dirty.Add { X0 = 0; Y0 = 0; X1 = targetW; Y1 = t1 }
                                     topCoveredEnd <- t1
                                     if blurPad > 0 then
                                         let b0 = max 0 (targetH - blurPad)
-                                        dirty.Add { X0 = 0; Y0 = b0; X1 = targetW; Y1 = targetH }
-                                        botCoveredStart <- b0
+                                        if blurEffectIntersectsStrip m 0.0 (float b0) (float targetW) (float targetH) body then
+                                            dirty.Add { X0 = 0; Y0 = b0; X1 = targetW; Y1 = targetH }
+                                            botCoveredStart <- b0
                                 if botCoveredStart > topCoveredEnd then
                                     if scrollDx < 0 then
                                         let r0 = max 0 (targetW + scrollDx - blurPad)
                                         dirty.Add { X0 = r0; Y0 = topCoveredEnd; X1 = targetW; Y1 = botCoveredStart }
                                         if blurPad > 0 then
-                                            dirty.Add { X0 = 0; Y0 = topCoveredEnd; X1 = min targetW blurPad; Y1 = botCoveredStart }
+                                            let l1 = min targetW blurPad
+                                            if blurEffectIntersectsStrip m 0.0 (float topCoveredEnd) (float l1) (float botCoveredStart) body then
+                                                dirty.Add { X0 = 0; Y0 = topCoveredEnd; X1 = l1; Y1 = botCoveredStart }
                                     elif scrollDx > 0 then
                                         let l1 = min targetW (scrollDx + blurPad)
                                         dirty.Add { X0 = 0; Y0 = topCoveredEnd; X1 = l1; Y1 = botCoveredStart }
                                         if blurPad > 0 then
-                                            dirty.Add { X0 = max 0 (targetW - blurPad); Y0 = topCoveredEnd; X1 = targetW; Y1 = botCoveredStart }
+                                            let r0 = max 0 (targetW - blurPad)
+                                            if blurEffectIntersectsStrip m (float r0) (float topCoveredEnd) (float targetW) (float botCoveredStart) body then
+                                                dirty.Add { X0 = r0; Y0 = topCoveredEnd; X1 = targetW; Y1 = botCoveredStart }
                                 for i = 0 to dynDirty.Count - 1 do
                                     let d = dynDirty.[i]
                                     if d.X1 > d.X0 && d.Y1 > d.Y0 then
@@ -8082,7 +9048,7 @@ module Raster =
                                 let maxDirtyArea = (viewportArea * 3L) / 4L
                                 if dirty.Count > 3
                                    || totalExpandedArea >= maxDirtyArea
-                                   || (dirty.Count >= 2 && totalExpandedArea >= viewportArea / 2L) then
+                                   || totalExpandedArea + int64 (max 0 (dirty.Count - 1)) * (viewportArea / 16L) >= maxDirtyArea then
                                     false
                                 else
                                     // 1. Shift overlapping pixels inside retainedFb.
