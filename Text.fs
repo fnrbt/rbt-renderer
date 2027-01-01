@@ -295,7 +295,7 @@ module Text =
     // Concurrent: the compositor renders on the event-loop thread while the
     // test-control / screenshot path can render on its own thread; a plain
     // Dictionary corrupts under that concurrent read+insert.
-    let private outlineCache = System.Collections.Concurrent.ConcurrentDictionary<int * int, PathSeg list>()
+    let private outlineCache = System.Collections.Concurrent.ConcurrentDictionary<struct (int * int), PathSeg list>()
 #endif
 
     /// Convert Rbt.OpenType PathCmd[] to renderer PathSeg list at normalized scale (font units).
@@ -303,7 +303,11 @@ module Text =
         match font.Face with
         | BitmapFace _ -> []
         | OutlineFace outline ->
+#if FABLE_COMPILER
             let key = (font.Id, glyphId)
+#else
+            let key = struct (font.Id, glyphId)
+#endif
             match outlineCache.TryGetValue(key) with
             | true, cached -> cached
             | _ ->
@@ -516,8 +520,8 @@ module Text =
         float (Pcf.glyphAdvance pcfFont glyphId) * scale
 
 #if !RBT
-    let private layoutCache = Dictionary<int * string, GlyphRun list>()
-    let private layoutCacheMaxEntries = 512
+    let private layoutCache = Dictionary<struct (int * int64 * string), GlyphRun list>()
+    let private layoutCacheMaxEntries = 1024
 
     let private runDirection (run: Rbt.Bidi.Types.DirectionalRun) =
         match run.RunDirection with
@@ -770,47 +774,211 @@ module Text =
                     ng)
             { run with Glyphs = glyphs })
 
+    let private layoutRunsRounded (fonts: FontData list) (fontSize: float) (text: string) : GlyphRun list =
+        match fonts with
+        | [] -> []
+        | _ when String.IsNullOrEmpty text -> []
+        | _ ->
+            let paragraph = Rbt.Bidi.Algorithm.resolveParagraph text
+            let mutable cursorX = 0.0
+            let mutable origPen = 0.0
+            let mutable newPen = 0.0
+            let output = ResizeArray<GlyphRun>()
+
+            for visualRun in paragraph.VisualRuns do
+                let dir = runDirection visualRun
+                let codepoints = ResizeArray<int>()
+                let mutable currentFont : FontData option = None
+
+                let flush () =
+                    match currentFont with
+                    | Some font when codepoints.Count > 0 ->
+                        let cps = codepoints.ToArray()
+                        let isMono = isMonospaceFont font
+                        match font.Face with
+                        | OutlineFace outline ->
+                            let scale = fontSize / unitsPerEm font
+                            let shaped = Rbt.Shaper.Shaper.shapeCodepoints outline.ShFont Rbt.Shaper.Shaper.ShaperConfig.defaults cps dir
+                            let sgs = shaped.Glyphs
+                            let glyphs = Array.zeroCreate<PositionedGlyph> sgs.Length
+                            let mutable x = cursorX
+                            for i = 0 to sgs.Length - 1 do
+                                let sg = sgs.[i]
+                                let gx = x + float sg.XOffset * scale
+                                let gy = float sg.YOffset * scale
+                                let adv = float sg.XAdvance * scale
+                                let offset = gx - origPen
+                                let rAdv = if isMono then System.Math.Round(adv, System.MidpointRounding.AwayFromZero) else adv
+                                glyphs.[i] <- { GlyphId = sg.GlyphId; X = newPen + offset; Y = gy; XAdv = rAdv }
+                                origPen <- origPen + adv
+                                newPen <- newPen + rAdv
+                                x <- x + adv
+                            cursorX <- cursorX + float shaped.TotalXAdvance * scale
+                            output.Add { Font = font; FontSize = fontSize; Glyphs = glyphs; Direction = dir }
+                        | BitmapFace pcfFont ->
+                            let scale = fontSize / unitsPerEm font
+                            let glyphs = Array.zeroCreate<PositionedGlyph> cps.Length
+                            let mutable x = cursorX
+                            for i = 0 to cps.Length - 1 do
+                                let glyphId = bitmapGlyphId pcfFont cps.[i]
+                                let adv = bitmapAdvance pcfFont scale glyphId
+                                let offset = x - origPen
+                                let rAdv = if isMono then System.Math.Round(adv, System.MidpointRounding.AwayFromZero) else adv
+                                glyphs.[i] <- { GlyphId = glyphId; X = newPen + offset; Y = 0.0; XAdv = rAdv }
+                                origPen <- origPen + adv
+                                newPen <- newPen + rAdv
+                                x <- x + adv
+                            cursorX <- x
+                            output.Add { Font = font; FontSize = fontSize; Glyphs = glyphs; Direction = dir }
+                        codepoints.Clear()
+                    | _ ->
+                        codepoints.Clear()
+
+                for ch in visualRun.Characters do
+                    let font = chooseFallbackFont fonts ch.CodePoint
+                    let sameFont =
+                        match currentFont with
+                        | Some current -> current.Id = font.Id
+                        | None -> false
+
+                    if not sameFont then
+                        flush ()
+                        currentFont <- Some font
+
+                    codepoints.Add ch.CodePoint
+
+                flush ()
+
+            Seq.toList output
+
     let layoutWithFallback (fonts: FontData list) (fontSize: float) (text: string) : GlyphRun list =
-        layoutRuns fonts fontSize text |> roundRunAdvances
+        layoutRunsRounded fonts fontSize text
 
     let layout (font: FontData) (fontSize: float) (text: string) : GlyphRun list =
-        let runs =
+        match font.Face with
+        | OutlineFace outline ->
+            let isMono = isMonospaceFont font
+            let mutable origPen = 0.0
+            let mutable newPen = 0.0
+            global.Rbt.Text.Engine.layout outline.TextFont fontSize text
+            |> List.map (fun run ->
+                let src = run.Glyphs
+                let glyphs = Array.zeroCreate<PositionedGlyph> src.Length
+                for i = 0 to src.Length - 1 do
+                    let g = src.[i]
+                    let offset = g.X - origPen
+                    let rAdv = if isMono then System.Math.Round(g.XAdv, System.MidpointRounding.AwayFromZero) else g.XAdv
+                    glyphs.[i] <- { GlyphId = g.GlyphId; X = newPen + offset; Y = g.Y; XAdv = rAdv }
+                    origPen <- origPen + g.XAdv
+                    newPen <- newPen + rAdv
+                { Font = font
+                  FontSize = run.FontSize
+                  Glyphs = glyphs
+                  Direction = run.Direction })
+        | BitmapFace _ ->
+            let key = struct (font.Id, System.BitConverter.DoubleToInt64Bits fontSize, text)
+            match layoutCache.TryGetValue(key) with
+            | true, cached -> cached
+            | _ ->
+                if layoutCache.Count >= layoutCacheMaxEntries then layoutCache.Clear()
+                let runs = layoutRunsRounded [ font ] fontSize text
+                layoutCache.[key] <- runs
+                runs
+
+    let private hasHighCodepoint (text: string) : bool =
+        let mutable i = 0
+        let mutable found = false
+        while not found && i < text.Length do
+            if int text.[i] >= 0x0590 then found <- true
+            i <- i + 1
+        found
+
+    let private sumRunAdvances (runs: GlyphRun list) : float =
+        let mutable total = 0.0
+        for r in runs do
+            let gs = r.Glyphs
+            for i = 0 to gs.Length - 1 do
+                total <- total + gs.[i].XAdv
+        total
+
+    // Sum rounded advances so measurement matches the integer-pixel
+    // grid the glyphs are actually painted on, without allocating PositionedGlyphs.
+    let measureWidth (font: FontData) (fontSize: float) (text: string) : float =
+        if String.IsNullOrEmpty text then 0.0
+        else
             match font.Face with
             | OutlineFace outline ->
-                global.Rbt.Text.Engine.layout outline.TextFont fontSize text
-                |> List.map (fun run ->
-                    { Font = font
-                      FontSize = run.FontSize
-                      Glyphs = run.Glyphs |> Array.map (fun g -> { GlyphId = g.GlyphId; X = g.X; Y = g.Y; XAdv = g.XAdv })
-                      Direction = run.Direction })
-            | BitmapFace _ ->
-                let key = (font.Id, text)
+                let isMono = isMonospaceFont font
+                let mutable total = 0.0
+                for run in global.Rbt.Text.Engine.layout outline.TextFont fontSize text do
+                    let src = run.Glyphs
+                    for i = 0 to src.Length - 1 do
+                        let adv = src.[i].XAdv
+                        total <- total + (if isMono then System.Math.Round(adv, System.MidpointRounding.AwayFromZero) else adv)
+                total
+            | BitmapFace pcfFont ->
+                let key = struct (font.Id, System.BitConverter.DoubleToInt64Bits fontSize, text)
                 match layoutCache.TryGetValue(key) with
-                | true, cached when List.isEmpty cached -> cached
-                | true, cached ->
-                    if cached.[0].FontSize = fontSize then cached
-                    else cached |> List.map (fun r ->
-                        let ratio = fontSize / r.FontSize
-                        { r with
-                            FontSize = fontSize
-                            Glyphs = r.Glyphs |> Array.map (fun g ->
-                                { g with X = g.X * ratio; Y = g.Y * ratio; XAdv = g.XAdv * ratio }) })
+                | true, cached -> sumRunAdvances cached
                 | _ ->
-                    if layoutCache.Count >= layoutCacheMaxEntries then layoutCache.Clear()
-                    let runs = layoutRuns [ font ] fontSize text
-                    layoutCache.[key] <- runs
-                    runs
-        roundRunAdvances runs
+                    if not (hasHighCodepoint text) then
+                        let scale = fontSize / unitsPerEm font
+                        let mutable total = 0.0
+                        let mutable i = 0
+                        while i < text.Length do
+                            let cp = int text.[i]
+                            let gid = bitmapGlyphId pcfFont cp
+                            total <- total + System.Math.Round(bitmapAdvance pcfFont scale gid, System.MidpointRounding.AwayFromZero)
+                            i <- i + 1
+                        total
+                    else
+                        sumRunAdvances (layout font fontSize text)
 
     let measureWidthWithFallback (fonts: FontData list) (fontSize: float) (text: string) : float =
-        layoutWithFallback fonts fontSize text
-        |> List.sumBy (fun r -> r.Glyphs |> Array.sumBy (fun g -> g.XAdv))
-
-    // Sum rounded advances (via layout) so measurement matches the integer-pixel
-    // grid the glyphs are actually painted on.
-    let measureWidth (font: FontData) (fontSize: float) (text: string) : float =
-        layout font fontSize text
-        |> List.sumBy (fun r -> r.Glyphs |> Array.sumBy (fun g -> g.XAdv))
+        if String.IsNullOrEmpty text || List.isEmpty fonts then 0.0
+        else
+            match fonts with
+            | [single] -> measureWidth single fontSize text
+            | _ ->
+                let paragraph = Rbt.Bidi.Algorithm.resolveParagraph text
+                let mutable total = 0.0
+                for visualRun in paragraph.VisualRuns do
+                    let dir = runDirection visualRun
+                    let codepoints = ResizeArray<int>()
+                    let mutable currentFont : FontData option = None
+                    let flush () =
+                        match currentFont with
+                        | Some font when codepoints.Count > 0 ->
+                            let cps = codepoints.ToArray()
+                            let isMono = isMonospaceFont font
+                            let scale = fontSize / unitsPerEm font
+                            match font.Face with
+                            | OutlineFace outline ->
+                                let shaped = Rbt.Shaper.Shaper.shapeCodepoints outline.ShFont Rbt.Shaper.Shaper.ShaperConfig.defaults cps dir
+                                let sgs = shaped.Glyphs
+                                for i = 0 to sgs.Length - 1 do
+                                    let adv = float sgs.[i].XAdvance * scale
+                                    total <- total + (if isMono then System.Math.Round(adv, System.MidpointRounding.AwayFromZero) else adv)
+                            | BitmapFace pcfFont ->
+                                for i = 0 to cps.Length - 1 do
+                                    let gid = bitmapGlyphId pcfFont cps.[i]
+                                    let adv = bitmapAdvance pcfFont scale gid
+                                    total <- total + (if isMono then System.Math.Round(adv, System.MidpointRounding.AwayFromZero) else adv)
+                            codepoints.Clear()
+                        | _ ->
+                            codepoints.Clear()
+                    for ch in visualRun.Characters do
+                        let font = chooseFallbackFont fonts ch.CodePoint
+                        let sameFont =
+                            match currentFont with
+                            | Some current -> current.Id = font.Id
+                            | None -> false
+                        if not sameFont then
+                            flush ()
+                            currentFont <- Some font
+                        codepoints.Add ch.CodePoint
+                    flush ()
+                total
 
     let clearCaches () =
         lock loadLock (fun () -> fontCache.Clear())

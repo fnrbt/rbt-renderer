@@ -33,6 +33,11 @@ void main() {
           mutable SampleHash: uint64
           mutable LastUsedFrame: int64 }
 
+    type BitmapGlyphEntry = {
+        X: int; Y: int
+        BearingX: int; BearingY: int; W: int; H: int
+    }
+
     type GlState =
         { mutable W: int; mutable H: int
           mutable Egl: Egl.EglContext
@@ -50,7 +55,12 @@ void main() {
           mutable ScratchTex: int
           mutable ScratchTexW: int
           mutable ScratchTexH: int
-          mutable ScratchFbs: System.Collections.Generic.Dictionary<struct (int * int), System.Collections.Generic.Stack<Framebuffer>> }
+          mutable ScratchFbs: System.Collections.Generic.Dictionary<struct (int * int), System.Collections.Generic.Stack<Framebuffer>>
+          mutable RectScratch: float32[]
+          mutable VertScratch: float32[]
+          GlyphScratchEntries: ResizeArray<BitmapGlyphEntry>
+          GlyphScratchX: ResizeArray<int>
+          GlyphScratchY: ResizeArray<int> }
 
     let ortho (w: float32) (h: float32) : float32[] =
         // Column-major orthographic projection: (0,0) top-left, (w,h) bottom-right, z=[-1,1]
@@ -60,44 +70,52 @@ void main() {
            -1.0f; 1.0f; 0.0f; 1.0f |]
 
     let transformToMat4 (m: Matrix3x2) (baseOrtho: float32[]) : float32[] =
-        // Multiply: ortho * [m11 m12 0 0; m21 m22 0 0; 0 0 1 0; dx dy 0 1] (column-major)
-        let a = Array.copy baseOrtho
-        let m11 = float32 m.M11
-        let m12 = float32 m.M12
-        let m21 = float32 m.M21
-        let m22 = float32 m.M22
-        let dx  = float32 m.DX
-        let dy  = float32 m.DY
-        // Result = ortho * T, computed column by column
-        let o = baseOrtho
-        // col 0
-        a.[0]  <- o.[0]*m11 + o.[4]*m12
-        a.[1]  <- o.[1]*m11 + o.[5]*m12
-        a.[2]  <- 0.0f
-        a.[3]  <- 0.0f
-        // col 1
-        a.[4]  <- o.[0]*m21 + o.[4]*m22
-        a.[5]  <- o.[1]*m21 + o.[5]*m22
-        a.[6]  <- 0.0f
-        a.[7]  <- 0.0f
-        // col 2
-        a.[8]  <- 0.0f
-        a.[9]  <- 0.0f
-        a.[10] <- -1.0f
-        a.[11] <- 0.0f
-        // col 3
-        a.[12] <- o.[0]*dx + o.[4]*dy + o.[12]
-        a.[13] <- o.[1]*dx + o.[5]*dy + o.[13]
-        a.[14] <- 0.0f
-        a.[15] <- 1.0f
-        a
+        if m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0 && m.DX = 0.0 && m.DY = 0.0 then
+            baseOrtho
+        else
+            // Multiply: ortho * [m11 m12 0 0; m21 m22 0 0; 0 0 1 0; dx dy 0 1] (column-major)
+            let a = Array.copy baseOrtho
+            let m11 = float32 m.M11
+            let m12 = float32 m.M12
+            let m21 = float32 m.M21
+            let m22 = float32 m.M22
+            let dx  = float32 m.DX
+            let dy  = float32 m.DY
+            // Result = ortho * T, computed column by column
+            let o = baseOrtho
+            // col 0
+            a.[0]  <- o.[0]*m11 + o.[4]*m12
+            a.[1]  <- o.[1]*m11 + o.[5]*m12
+            a.[2]  <- 0.0f
+            a.[3]  <- 0.0f
+            // col 1
+            a.[4]  <- o.[0]*m21 + o.[4]*m22
+            a.[5]  <- o.[1]*m21 + o.[5]*m22
+            a.[6]  <- 0.0f
+            a.[7]  <- 0.0f
+            // col 2
+            a.[8]  <- 0.0f
+            a.[9]  <- 0.0f
+            a.[10] <- -1.0f
+            a.[11] <- 0.0f
+            // col 3
+            a.[12] <- o.[0]*dx + o.[4]*dy + o.[12]
+            a.[13] <- o.[1]*dx + o.[5]*dy + o.[13]
+            a.[14] <- 0.0f
+            a.[15] <- 1.0f
+            a
+
+    let uploadVertsRange (st: GlState) (verts: float32[]) (floatCount: int) =
+        Gl.glBindBuffer(Gl.GL_ARRAY_BUFFER, st.Vbo)
+        if floatCount > 0 then
+            use p = fixed verts
+            Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (floatCount * 4), NativeInterop.NativePtr.toNativeInt p, Gl.GL_DYNAMIC_DRAW)
+        else
+            Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint 0, nativeint 0, Gl.GL_DYNAMIC_DRAW)
+        Gl.glVertexAttribPointer(st.LocPos, 2, Gl.GL_FLOAT, false, 0, nativeint 0)
 
     let uploadVerts (st: GlState) (verts: float32[]) =
-        Gl.glBindBuffer(Gl.GL_ARRAY_BUFFER, st.Vbo)
-        let h = GCHandle.Alloc(verts, GCHandleType.Pinned)
-        try Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (verts.Length * 4), h.AddrOfPinnedObject(), Gl.GL_DYNAMIC_DRAW)
-        finally h.Free()
-        Gl.glVertexAttribPointer(st.LocPos, 2, Gl.GL_FLOAT, false, 0, nativeint 0)
+        uploadVertsRange st verts verts.Length
 
     let setColor (st: GlState) (c: Color) =
         let r = float32 c.R / 255.0f
@@ -443,13 +461,11 @@ void main() {
         Gl.glActiveTexture(Gl.GL_TEXTURE0)
         // Unbind VBO so glVertexAttribPointer uses client-side pointer, not VBO offset
         Gl.glBindBuffer(Gl.GL_ARRAY_BUFFER, 0)
-        // Draw fullscreen quad using pinned array
-        let h = GCHandle.Alloc(fullscreenQuadVerts, GCHandleType.Pinned)
-        try
-            Gl.glEnableVertexAttribArray(shader.LocPos)
-            Gl.glVertexAttribPointer(shader.LocPos, 2, Gl.GL_FLOAT, false, 0, h.AddrOfPinnedObject())
-            Gl.glDrawArrays(Gl.GL_TRIANGLES, 0, 6)
-        finally h.Free()
+        // Draw fullscreen quad using fixed pointer
+        use p = fixed fullscreenQuadVerts
+        Gl.glEnableVertexAttribArray(shader.LocPos)
+        Gl.glVertexAttribPointer(shader.LocPos, 2, Gl.GL_FLOAT, false, 0, NativeInterop.NativePtr.toNativeInt p)
+        Gl.glDrawArrays(Gl.GL_TRIANGLES, 0, 6)
 
     let restoreMainState (st: GlState) =
         Gl.glBindFramebuffer(Gl.GL_FRAMEBUFFER, st.ActiveFbo)
@@ -557,13 +573,12 @@ void main() {
                 | Some s -> ensureScratchBytes s needed
                 | None -> Array.zeroCreate<byte> needed
             swizzleBgraToRgba fb bytes
-            let h = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-            try
-                if subImage then
-                    Gl.glTexSubImage2D(Gl.GL_TEXTURE_2D, 0, 0, 0, fb.W, fb.H, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, h.AddrOfPinnedObject())
-                else
-                    Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_RGBA, fb.W, fb.H, 0, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, h.AddrOfPinnedObject())
-            finally h.Free()
+            use p = fixed bytes
+            let ptr = if bytes.Length > 0 then NativeInterop.NativePtr.toNativeInt p else nativeint 0
+            if subImage then
+                Gl.glTexSubImage2D(Gl.GL_TEXTURE_2D, 0, 0, 0, fb.W, fb.H, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, ptr)
+            else
+                Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_RGBA, fb.W, fb.H, 0, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, ptr)
 
     let uploadTextureWithState (st: GlState option) (fb: Framebuffer) : int =
         let mutable tex = 0
@@ -783,11 +798,6 @@ void main() {
         vertex 20 x0 y1 u0 v1
         i + 24
 
-    type private BitmapGlyphEntry = {
-        X: int; Y: int
-        BearingX: int; BearingY: int; W: int; H: int
-    }
-
     type private BitmapGlyphAtlas = {
         mutable Pixels: byte[]
         mutable AtlasW: int; mutable AtlasH: int
@@ -795,6 +805,9 @@ void main() {
         Entries: Collections.Generic.Dictionary<struct (int * int * Matrix3x2), BitmapGlyphEntry>
         mutable Dirty: bool
         mutable TexId: int
+        mutable AllocatedAtlasH: int
+        mutable DirtyMinY: int
+        mutable DirtyMaxY: int
     }
 
     let private bitmapAtlas : BitmapGlyphAtlas =
@@ -803,7 +816,8 @@ void main() {
           AtlasW = w; AtlasH = h
           CursorX = 0; CursorY = 0; RowH = 0
           Entries = Collections.Generic.Dictionary()
-          Dirty = true; TexId = 0 }
+          Dirty = true; TexId = 0
+          AllocatedAtlasH = 0; DirtyMinY = 0; DirtyMaxY = h }
 
     /// Drop the bitmap glyph atlas's GL texture so it's re-created + re-uploaded in a fresh context.
     /// The CPU-side glyph entries/pixels stay valid (only the GL texture id is per-context); marking
@@ -812,6 +826,9 @@ void main() {
     let private resetBitmapAtlasGl () =
         bitmapAtlas.TexId <- 0
         bitmapAtlas.Dirty <- true
+        bitmapAtlas.AllocatedAtlasH <- 0
+        bitmapAtlas.DirtyMinY <- 0
+        bitmapAtlas.DirtyMaxY <- bitmapAtlas.AtlasH
 
     let private ensureBitmapGlyph (font: Text.FontData) glyphId (em: Matrix3x2) =
         let key = struct (Text.fontId font, glyphId, em)
@@ -852,6 +869,8 @@ void main() {
                     atlas.Entries.[key] <- entry
                     atlas.CursorX <- atlas.CursorX + gw
                     atlas.RowH <- max atlas.RowH gh
+                    atlas.DirtyMinY <- min atlas.DirtyMinY ay
+                    atlas.DirtyMaxY <- max atlas.DirtyMaxY (ay + gh)
                     atlas.Dirty <- true
                     Some entry
 
@@ -859,9 +878,9 @@ void main() {
     /// accumulation uses the same per-pixel equations as the raster backend;
     /// drawing the objects themselves still uses the GL command dispatcher.
     let private readTransparencyPixels (fb: Framebuffer) (bytes: byte[]) =
-        let handle = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-        try Gl.glReadPixels(0, 0, fb.W, fb.H, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, handle.AddrOfPinnedObject())
-        finally handle.Free()
+        if bytes.Length > 0 then
+            use p = fixed bytes
+            Gl.glReadPixels(0, 0, fb.W, fb.H, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, NativeInterop.NativePtr.toNativeInt p)
         let pixels = fb.Px.Span
         for y = 0 to fb.H - 1 do
             let row = (fb.H - 1 - y) * fb.W * 4
@@ -886,9 +905,9 @@ void main() {
         let mutable texture = 0
         Gl.glGenTextures(1, &texture)
         Gl.glBindTexture(Gl.GL_TEXTURE_2D, texture)
-        let handle = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-        try Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_RGBA, fb.W, fb.H, 0, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, handle.AddrOfPinnedObject())
-        finally handle.Free()
+        use p = fixed bytes
+        let ptr = if bytes.Length > 0 then NativeInterop.NativePtr.toNativeInt p else nativeint 0
+        Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_RGBA, fb.W, fb.H, 0, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, ptr)
         Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MIN_FILTER, Gl.GL_NEAREST)
         Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MAG_FILTER, Gl.GL_NEAREST)
         Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_WRAP_S, Gl.GL_CLAMP_TO_EDGE)
@@ -921,13 +940,13 @@ void main() {
             let dstU32 = MemoryMarshal.Cast<byte, uint32>(Span<byte>(bytes, 0, w * h * 4))
             for y = 0 to h - 1 do
                 srcU32.Slice(y * w, w).CopyTo(dstU32.Slice((h - 1 - y) * w, w))
-            let handle = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-            try
+            do
+                use p = fixed bytes
+                let ptr = if bytes.Length > 0 then NativeInterop.NativePtr.toNativeInt p else nativeint 0
                 if needAlloc then
-                    Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_BGRA_EXT, w, h, 0, Gl.GL_BGRA_EXT, Gl.GL_UNSIGNED_BYTE, handle.AddrOfPinnedObject())
+                    Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_BGRA_EXT, w, h, 0, Gl.GL_BGRA_EXT, Gl.GL_UNSIGNED_BYTE, ptr)
                 else
-                    Gl.glTexSubImage2D(Gl.GL_TEXTURE_2D, 0, 0, 0, w, h, Gl.GL_BGRA_EXT, Gl.GL_UNSIGNED_BYTE, handle.AddrOfPinnedObject())
-            finally handle.Free()
+                    Gl.glTexSubImage2D(Gl.GL_TEXTURE_2D, 0, 0, 0, w, h, Gl.GL_BGRA_EXT, Gl.GL_UNSIGNED_BYTE, ptr)
             if st.BgraUploadSupported = 0 then
                 if Gl.glGetError() = 0 then
                     st.BgraUploadSupported <- 1
@@ -937,13 +956,12 @@ void main() {
             else uploadedBgra <- true
         if not uploadedBgra then
             writeTransparencyBytes fb bytes
-            let handle = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-            try
-                if needAlloc then
-                    Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_RGBA, w, h, 0, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, handle.AddrOfPinnedObject())
-                else
-                    Gl.glTexSubImage2D(Gl.GL_TEXTURE_2D, 0, 0, 0, w, h, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, handle.AddrOfPinnedObject())
-            finally handle.Free()
+            use p = fixed bytes
+            let ptr = if bytes.Length > 0 then NativeInterop.NativePtr.toNativeInt p else nativeint 0
+            if needAlloc then
+                Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_RGBA, w, h, 0, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, ptr)
+            else
+                Gl.glTexSubImage2D(Gl.GL_TEXTURE_2D, 0, 0, 0, w, h, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, ptr)
         st.ScratchTex
 
     /// CPU callbacks use the same full-frame, top-left BGRA PixelPass contract
@@ -963,9 +981,9 @@ void main() {
         if hasPending then
             writeTransparencyBytes (Framebuffer.ofArray pixels w h) bytes
             Gl.glBindTexture(Gl.GL_TEXTURE_2D, texture)
-            let handle = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-            try Gl.glTexSubImage2D(Gl.GL_TEXTURE_2D, 0, 0, 0, w, h, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, handle.AddrOfPinnedObject())
-            finally handle.Free()
+            if bytes.Length > 0 then
+                use p = fixed bytes
+                Gl.glTexSubImage2D(Gl.GL_TEXTURE_2D, 0, 0, 0, w, h, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, NativeInterop.NativePtr.toNativeInt p)
             Gl.glBindTexture(Gl.GL_TEXTURE_2D, 0)
 
 
@@ -1031,15 +1049,28 @@ void main() {
                 setMVP st orthoBase
                 setColor st c
                 Gl.glDisable(Gl.GL_BLEND)
-                drawTriangles st (rectVerts 0.0 0.0 (float st.W) (float st.H))
+                let rv = st.RectScratch
+                let mutable at = 0
+                Virgl.rectangle 0.0f 0.0f (float32 st.W) (float32 st.H) (fun px py ->
+                    rv.[at] <- px
+                    rv.[at + 1] <- py
+                    at <- at + 2)
+                uploadVertsRange st rv 12
+                Gl.glDrawArrays(Gl.GL_TRIANGLES, 0, 6)
                 Gl.glEnable(Gl.GL_BLEND)
             // Keep softFb transparent - only software fallback commands write to it
 
         | FillRect (r, c) ->
             setMVP st mvp
             setColor st c
-            let verts = rectVerts (float r.Pos.X) (float r.Pos.Y) (float r.Size.X) (float r.Size.Y)
-            drawTriangles st verts
+            let rv = st.RectScratch
+            let mutable at = 0
+            Virgl.rectangle (float32 r.Pos.X) (float32 r.Pos.Y) (float32 (r.Pos.X + r.Size.X)) (float32 (r.Pos.Y + r.Size.Y)) (fun px py ->
+                rv.[at] <- px
+                rv.[at + 1] <- py
+                at <- at + 2)
+            uploadVertsRange st rv 12
+            Gl.glDrawArrays(Gl.GL_TRIANGLES, 0, 6)
 
         | ShaderFill (r, expr) ->
             let shader = GlslCompiler.buildShaderFill expr
@@ -1448,7 +1479,13 @@ void main() {
             let y0 = float32 (float dstRect.Pos.Y)
             let x1 = float32 (float dstRect.Pos.X + float dstRect.Size.X)
             let y1 = float32 (float dstRect.Pos.Y + float dstRect.Size.Y)
-            let quadVerts = [| x0;y0;u0;v0; x1;y0;u1;v0; x1;y1;u1;v1; x0;y0;u0;v0; x1;y1;u1;v1; x0;y1;u0;v1 |]
+            let quadVerts = st.VertScratch
+            quadVerts.[0] <- x0; quadVerts.[1] <- y0; quadVerts.[2] <- u0; quadVerts.[3] <- v0
+            quadVerts.[4] <- x1; quadVerts.[5] <- y0; quadVerts.[6] <- u1; quadVerts.[7] <- v0
+            quadVerts.[8] <- x1; quadVerts.[9] <- y1; quadVerts.[10] <- u1; quadVerts.[11] <- v1
+            quadVerts.[12] <- x0; quadVerts.[13] <- y0; quadVerts.[14] <- u0; quadVerts.[15] <- v0
+            quadVerts.[16] <- x1; quadVerts.[17] <- y1; quadVerts.[18] <- u1; quadVerts.[19] <- v1
+            quadVerts.[20] <- x0; quadVerts.[21] <- y1; quadVerts.[22] <- u0; quadVerts.[23] <- v1
             let texShader = GlslCompiler.buildTexturedQuadShader ()
             Gl.glUseProgram(texShader.Program)
             Gl.glUniformMatrix4fv(texShader.LocMVP, 1, false, mvp)
@@ -1457,9 +1494,9 @@ void main() {
             if texShader.LocTex0 >= 0 then Gl.glUniform1i(texShader.LocTex0, 0)
             if texShader.LocOpacity >= 0 then Gl.glUniform1f(texShader.LocOpacity, 1.0f)
             Gl.glBindBuffer(Gl.GL_ARRAY_BUFFER, st.Vbo)
-            let handle = GCHandle.Alloc(quadVerts, GCHandleType.Pinned)
-            try Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (quadVerts.Length * 4), handle.AddrOfPinnedObject(), Gl.GL_DYNAMIC_DRAW)
-            finally handle.Free()
+            do
+                use p = fixed quadVerts
+                Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (24 * 4), NativeInterop.NativePtr.toNativeInt p, Gl.GL_DYNAMIC_DRAW)
             Gl.glEnableVertexAttribArray(texShader.LocPos)
             if texShader.LocUV >= 0 then Gl.glEnableVertexAttribArray(texShader.LocUV)
             Gl.glVertexAttribPointer(texShader.LocPos, 2, Gl.GL_FLOAT, false, 16, nativeint 0)
@@ -1986,16 +2023,17 @@ void main() {
             // Full-screen quad in pixel coordinates: (0,0)-(W,H)
             let w = float32 st.W
             let h = float32 st.H
-            let quadVerts = [| 0.0f; 0.0f; 0.0f; 0.0f
-                               w; 0.0f; 1.0f; 0.0f
-                               w; h; 1.0f; 1.0f
-                               0.0f; 0.0f; 0.0f; 0.0f
-                               w; h; 1.0f; 1.0f
-                               0.0f; h; 0.0f; 1.0f |]
+            let quadVerts = st.VertScratch
+            quadVerts.[0] <- 0.0f; quadVerts.[1] <- 0.0f; quadVerts.[2] <- 0.0f; quadVerts.[3] <- 0.0f
+            quadVerts.[4] <- w; quadVerts.[5] <- 0.0f; quadVerts.[6] <- 1.0f; quadVerts.[7] <- 0.0f
+            quadVerts.[8] <- w; quadVerts.[9] <- h; quadVerts.[10] <- 1.0f; quadVerts.[11] <- 1.0f
+            quadVerts.[12] <- 0.0f; quadVerts.[13] <- 0.0f; quadVerts.[14] <- 0.0f; quadVerts.[15] <- 0.0f
+            quadVerts.[16] <- w; quadVerts.[17] <- h; quadVerts.[18] <- 1.0f; quadVerts.[19] <- 1.0f
+            quadVerts.[20] <- 0.0f; quadVerts.[21] <- h; quadVerts.[22] <- 0.0f; quadVerts.[23] <- 1.0f
             Gl.glBindBuffer(Gl.GL_ARRAY_BUFFER, st.Vbo)
-            let handle = GCHandle.Alloc(quadVerts, GCHandleType.Pinned)
-            try Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (quadVerts.Length * 4), handle.AddrOfPinnedObject(), Gl.GL_DYNAMIC_DRAW)
-            finally handle.Free()
+            do
+                use p = fixed quadVerts
+                Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (24 * 4), NativeInterop.NativePtr.toNativeInt p, Gl.GL_DYNAMIC_DRAW)
             Gl.glEnableVertexAttribArray(texShader.LocPos)
             if texShader.LocUV >= 0 then Gl.glEnableVertexAttribArray(texShader.LocUV)
             Gl.glVertexAttribPointer(texShader.LocPos, 2, Gl.GL_FLOAT, false, 16, nativeint 0)
@@ -2304,47 +2342,78 @@ void main() {
                         atlas.CursorX <- 0
                         atlas.CursorY <- 0
                         atlas.RowH <- 0
-                    let entries =
-                        run.Glyphs |> Array.choose (fun g ->
-                            let x, y = ox + g.X, oy + g.Y
-                            let wx, wy = if deviceSpace then Raster.transformVec m x y else x, y
-                            let wx = wx / bitmapStretchX
-                            let dstX, dstY = floor wx, floor wy
-                            let mask =
-                                if bitmapFace then em
-                                else { em with DX = floor ((wx - dstX) * 4.0) * 0.25
-                                               DY = floor ((wy - dstY) * 4.0) * 0.25 }
-                            let dstX, dstY = int dstX, int dstY
-                            match ensureBitmapGlyph run.Font g.GlyphId mask with
-                            | Some entry -> Some (dstX, dstY, entry)
-                            | None -> None)
-                    // Upload bitmap atlas texture if dirty
+                        atlas.DirtyMinY <- 0
+                        atlas.DirtyMaxY <- atlas.AtlasH
+                    let entries = st.GlyphScratchEntries
+                    let xs = st.GlyphScratchX
+                    let ys = st.GlyphScratchY
+                    entries.Clear()
+                    xs.Clear()
+                    ys.Clear()
+                    let glyphs = run.Glyphs
+                    for gi = 0 to glyphs.Length - 1 do
+                        let g = glyphs.[gi]
+                        let x, y = ox + g.X, oy + g.Y
+                        let wx, wy = if deviceSpace then Raster.transformVec m x y else x, y
+                        let wx = wx / bitmapStretchX
+                        let dstX, dstY = floor wx, floor wy
+                        let mask =
+                            if bitmapFace then em
+                            else { em with DX = floor ((wx - dstX) * 4.0) * 0.25
+                                           DY = floor ((wy - dstY) * 4.0) * 0.25 }
+                        match ensureBitmapGlyph run.Font g.GlyphId mask with
+                        | Some entry ->
+                            entries.Add entry
+                            xs.Add (int dstX)
+                            ys.Add (int dstY)
+                        | None -> ()
+                    // Upload bitmap atlas texture if dirty (sub-image when height unchanged)
                     if atlas.Dirty then
                         if atlas.TexId = 0 then
                             let mutable tex = 0
                             Gl.glGenTextures(1, &tex)
                             atlas.TexId <- tex
+                            atlas.AllocatedAtlasH <- 0
                         Gl.glActiveTexture(Gl.GL_TEXTURE0)
                         Gl.glBindTexture(Gl.GL_TEXTURE_2D, atlas.TexId)
-                        let h = GCHandle.Alloc(atlas.Pixels, GCHandleType.Pinned)
-                        try Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_LUMINANCE, atlas.AtlasW, atlas.AtlasH, 0, Gl.GL_LUMINANCE, Gl.GL_UNSIGNED_BYTE, h.AddrOfPinnedObject())
-                        finally h.Free()
-                        Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MIN_FILTER, Gl.GL_NEAREST)
-                        Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MAG_FILTER, Gl.GL_NEAREST)
-                        Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_WRAP_S, Gl.GL_CLAMP_TO_EDGE)
-                        Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_WRAP_T, Gl.GL_CLAMP_TO_EDGE)
+                        if atlas.AllocatedAtlasH <> atlas.AtlasH then
+                            use p = fixed atlas.Pixels
+                            Gl.glTexImage2D(Gl.GL_TEXTURE_2D, 0, Gl.GL_LUMINANCE, atlas.AtlasW, atlas.AtlasH, 0, Gl.GL_LUMINANCE, Gl.GL_UNSIGNED_BYTE, NativeInterop.NativePtr.toNativeInt p)
+                            Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MIN_FILTER, Gl.GL_NEAREST)
+                            Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_MAG_FILTER, Gl.GL_NEAREST)
+                            Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_WRAP_S, Gl.GL_CLAMP_TO_EDGE)
+                            Gl.glTexParameteri(Gl.GL_TEXTURE_2D, Gl.GL_TEXTURE_WRAP_T, Gl.GL_CLAMP_TO_EDGE)
+                            atlas.AllocatedAtlasH <- atlas.AtlasH
+                        elif atlas.DirtyMaxY > atlas.DirtyMinY then
+                            let y0 = max 0 atlas.DirtyMinY
+                            let y1 = min atlas.AtlasH atlas.DirtyMaxY
+                            if y1 > y0 then
+                                use p = fixed atlas.Pixels
+                                let rowPtr = NativeInterop.NativePtr.toNativeInt p + nativeint (y0 * atlas.AtlasW)
+                                Gl.glTexSubImage2D(Gl.GL_TEXTURE_2D, 0, 0, y0, atlas.AtlasW, y1 - y0, Gl.GL_LUMINANCE, Gl.GL_UNSIGNED_BYTE, rowPtr)
                         atlas.Dirty <- false
-                    // Build vertex array — each glyph positioned at pixel coords with bitmap bearing
-                    let verts = Array.zeroCreate<float32> (entries.Length * 6 * 4)
+                        atlas.DirtyMinY <- System.Int32.MaxValue
+                        atlas.DirtyMaxY <- 0
+                    // Build vertex array into reusable scratch buffer
+                    let count = entries.Count
+                    let neededFloats = count * 24
+                    if st.VertScratch.Length < neededFloats then
+                        let mutable cap = max 256 st.VertScratch.Length
+                        while cap < neededFloats do cap <- cap * 2
+                        st.VertScratch <- Array.zeroCreate<float32> cap
+                    let verts = st.VertScratch
                     let mutable vi = 0
-                    for (dstX, dstY, entry) in entries do
+                    for i = 0 to count - 1 do
+                        let entry = entries.[i]
+                        let dstX = xs.[i]
+                        let dstY = ys.[i]
                         let x0 = float32 (float (dstX + entry.BearingX) * bitmapStretchX)
                         let y0 = float32 (dstY + entry.BearingY)
                         let x1 = x0 + float32 (float entry.W * bitmapStretchX)
                         let y1 = y0 + float32 entry.H
                         vi <- glyphQuad verts vi x0 y0 x1 y1 entry.X entry.Y entry.W entry.H atlas.AtlasW atlas.AtlasH
                     let ts = TextShader.getShader ()
-                    if entries.Length > 0 && vi > 0 then
+                    if count > 0 && vi > 0 then
                         Gl.glUseProgram(ts.Program)
                         Gl.glUniformMatrix4fv(ts.LocMVP, 1, false, if deviceSpace then orthoBase else mvp)
                         let color = match paint with Solid c -> c | _ -> Color.white
@@ -2360,14 +2429,14 @@ void main() {
                         Gl.glBindTexture(Gl.GL_TEXTURE_2D, atlas.TexId)
                         Gl.glUniform1i(ts.LocAtlas, 0)
                         Gl.glBindBuffer(Gl.GL_ARRAY_BUFFER, st.Vbo)
-                        let handle = GCHandle.Alloc(verts, GCHandleType.Pinned)
-                        try Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (verts.Length * 4), handle.AddrOfPinnedObject(), Gl.GL_DYNAMIC_DRAW)
-                        finally handle.Free()
+                        do
+                            use p = fixed verts
+                            Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (vi * 4), NativeInterop.NativePtr.toNativeInt p, Gl.GL_DYNAMIC_DRAW)
                         Gl.glEnableVertexAttribArray(ts.LocPos)
                         Gl.glEnableVertexAttribArray(ts.LocUV)
                         Gl.glVertexAttribPointer(ts.LocPos, 2, Gl.GL_FLOAT, false, 16, nativeint 0)
                         Gl.glVertexAttribPointer(ts.LocUV, 2, Gl.GL_FLOAT, false, 16, nativeint 8)
-                        Gl.glDrawArrays(Gl.GL_TRIANGLES, 0, entries.Length * 6)
+                        Gl.glDrawArrays(Gl.GL_TRIANGLES, 0, count * 6)
                         Gl.glDisableVertexAttribArray(ts.LocUV)
                         restoreMainState st
                 else
@@ -2407,7 +2476,13 @@ void main() {
             let y0 = float32 (float dstPos.Y)
             let x1 = x0 + float32 src.W
             let y1 = y0 + float32 src.H
-            let quadVerts = [| x0;y0;0.0f;0.0f; x1;y0;1.0f;0.0f; x1;y1;1.0f;1.0f; x0;y0;0.0f;0.0f; x1;y1;1.0f;1.0f; x0;y1;0.0f;1.0f |]
+            let quadVerts = st.VertScratch
+            quadVerts.[0] <- x0; quadVerts.[1] <- y0; quadVerts.[2] <- 0.0f; quadVerts.[3] <- 0.0f
+            quadVerts.[4] <- x1; quadVerts.[5] <- y0; quadVerts.[6] <- 1.0f; quadVerts.[7] <- 0.0f
+            quadVerts.[8] <- x1; quadVerts.[9] <- y1; quadVerts.[10] <- 1.0f; quadVerts.[11] <- 1.0f
+            quadVerts.[12] <- x0; quadVerts.[13] <- y0; quadVerts.[14] <- 0.0f; quadVerts.[15] <- 0.0f
+            quadVerts.[16] <- x1; quadVerts.[17] <- y1; quadVerts.[18] <- 1.0f; quadVerts.[19] <- 1.0f
+            quadVerts.[20] <- x0; quadVerts.[21] <- y1; quadVerts.[22] <- 0.0f; quadVerts.[23] <- 1.0f
             let texShader = GlslCompiler.buildTexturedQuadShader ()
             Gl.glUseProgram(texShader.Program)
             Gl.glUniformMatrix4fv(texShader.LocMVP, 1, false, mvp)
@@ -2416,9 +2491,9 @@ void main() {
             if texShader.LocTex0 >= 0 then Gl.glUniform1i(texShader.LocTex0, 0)
             if texShader.LocOpacity >= 0 then Gl.glUniform1f(texShader.LocOpacity, float32 opacity)
             Gl.glBindBuffer(Gl.GL_ARRAY_BUFFER, st.Vbo)
-            let handle = GCHandle.Alloc(quadVerts, GCHandleType.Pinned)
-            try Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (quadVerts.Length * 4), handle.AddrOfPinnedObject(), Gl.GL_DYNAMIC_DRAW)
-            finally handle.Free()
+            do
+                use p = fixed quadVerts
+                Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (24 * 4), NativeInterop.NativePtr.toNativeInt p, Gl.GL_DYNAMIC_DRAW)
             Gl.glEnableVertexAttribArray(texShader.LocPos)
             if texShader.LocUV >= 0 then Gl.glEnableVertexAttribArray(texShader.LocUV)
             Gl.glVertexAttribPointer(texShader.LocPos, 2, Gl.GL_FLOAT, false, 16, nativeint 0)
@@ -2434,7 +2509,13 @@ void main() {
             let y0 = float32 (float dstPos.Y)
             let x1 = x0 + float32 w
             let y1 = y0 + float32 h
-            let quadVerts = [| x0;y0;0.0f;0.0f; x1;y0;1.0f;0.0f; x1;y1;1.0f;1.0f; x0;y0;0.0f;0.0f; x1;y1;1.0f;1.0f; x0;y1;0.0f;1.0f |]
+            let quadVerts = st.VertScratch
+            quadVerts.[0] <- x0; quadVerts.[1] <- y0; quadVerts.[2] <- 0.0f; quadVerts.[3] <- 0.0f
+            quadVerts.[4] <- x1; quadVerts.[5] <- y0; quadVerts.[6] <- 1.0f; quadVerts.[7] <- 0.0f
+            quadVerts.[8] <- x1; quadVerts.[9] <- y1; quadVerts.[10] <- 1.0f; quadVerts.[11] <- 1.0f
+            quadVerts.[12] <- x0; quadVerts.[13] <- y0; quadVerts.[14] <- 0.0f; quadVerts.[15] <- 0.0f
+            quadVerts.[16] <- x1; quadVerts.[17] <- y1; quadVerts.[18] <- 1.0f; quadVerts.[19] <- 1.0f
+            quadVerts.[20] <- x0; quadVerts.[21] <- y1; quadVerts.[22] <- 0.0f; quadVerts.[23] <- 1.0f
             let texShader = GlslCompiler.buildExternalTexturedQuadShader ()
             Gl.glUseProgram(texShader.Program)
             Gl.glUniformMatrix4fv(texShader.LocMVP, 1, false, mvp)
@@ -2443,9 +2524,9 @@ void main() {
             if texShader.LocTex0 >= 0 then Gl.glUniform1i(texShader.LocTex0, 0)
             if texShader.LocOpacity >= 0 then Gl.glUniform1f(texShader.LocOpacity, float32 opacity)
             Gl.glBindBuffer(Gl.GL_ARRAY_BUFFER, st.Vbo)
-            let handle = GCHandle.Alloc(quadVerts, GCHandleType.Pinned)
-            try Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (quadVerts.Length * 4), handle.AddrOfPinnedObject(), Gl.GL_DYNAMIC_DRAW)
-            finally handle.Free()
+            do
+                use p = fixed quadVerts
+                Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (24 * 4), NativeInterop.NativePtr.toNativeInt p, Gl.GL_DYNAMIC_DRAW)
             Gl.glEnableVertexAttribArray(texShader.LocPos)
             if texShader.LocUV >= 0 then Gl.glEnableVertexAttribArray(texShader.LocUV)
             Gl.glVertexAttribPointer(texShader.LocPos, 2, Gl.GL_FLOAT, false, 16, nativeint 0)
@@ -2463,7 +2544,13 @@ void main() {
             let y0 = float32 (float dstPos.Y)
             let x1 = x0 + float32 w
             let y1 = y0 + float32 h
-            let quadVerts = [| x0;y0;0.0f;0.0f; x1;y0;1.0f;0.0f; x1;y1;1.0f;1.0f; x0;y0;0.0f;0.0f; x1;y1;1.0f;1.0f; x0;y1;0.0f;1.0f |]
+            let quadVerts = st.VertScratch
+            quadVerts.[0] <- x0; quadVerts.[1] <- y0; quadVerts.[2] <- 0.0f; quadVerts.[3] <- 0.0f
+            quadVerts.[4] <- x1; quadVerts.[5] <- y0; quadVerts.[6] <- 1.0f; quadVerts.[7] <- 0.0f
+            quadVerts.[8] <- x1; quadVerts.[9] <- y1; quadVerts.[10] <- 1.0f; quadVerts.[11] <- 1.0f
+            quadVerts.[12] <- x0; quadVerts.[13] <- y0; quadVerts.[14] <- 0.0f; quadVerts.[15] <- 0.0f
+            quadVerts.[16] <- x1; quadVerts.[17] <- y1; quadVerts.[18] <- 1.0f; quadVerts.[19] <- 1.0f
+            quadVerts.[20] <- x0; quadVerts.[21] <- y1; quadVerts.[22] <- 0.0f; quadVerts.[23] <- 1.0f
             let texShader = GlslCompiler.buildTexturedQuadShader ()
             Gl.glUseProgram(texShader.Program)
             Gl.glUniformMatrix4fv(texShader.LocMVP, 1, false, mvp)
@@ -2472,9 +2559,9 @@ void main() {
             if texShader.LocTex0 >= 0 then Gl.glUniform1i(texShader.LocTex0, 0)
             if texShader.LocOpacity >= 0 then Gl.glUniform1f(texShader.LocOpacity, float32 opacity)
             Gl.glBindBuffer(Gl.GL_ARRAY_BUFFER, st.Vbo)
-            let handle = GCHandle.Alloc(quadVerts, GCHandleType.Pinned)
-            try Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (quadVerts.Length * 4), handle.AddrOfPinnedObject(), Gl.GL_DYNAMIC_DRAW)
-            finally handle.Free()
+            do
+                use p = fixed quadVerts
+                Gl.glBufferData(Gl.GL_ARRAY_BUFFER, nativeint (24 * 4), NativeInterop.NativePtr.toNativeInt p, Gl.GL_DYNAMIC_DRAW)
             Gl.glEnableVertexAttribArray(texShader.LocPos)
             if texShader.LocUV >= 0 then Gl.glEnableVertexAttribArray(texShader.LocUV)
             Gl.glVertexAttribPointer(texShader.LocPos, 2, Gl.GL_FLOAT, false, 16, nativeint 0)
@@ -2493,7 +2580,12 @@ void main() {
               TexCache = System.Collections.Generic.Dictionary<uint32[], TexCacheEntry>()
               FrameSerial = 0L; BgraUploadSupported = 0; ScratchBytes = null
               ScratchTex = 0; ScratchTexW = 0; ScratchTexH = 0
-              ScratchFbs = System.Collections.Generic.Dictionary<struct (int * int), System.Collections.Generic.Stack<Framebuffer>>() }
+              ScratchFbs = System.Collections.Generic.Dictionary<struct (int * int), System.Collections.Generic.Stack<Framebuffer>>()
+              RectScratch = Array.zeroCreate<float32> 12
+              VertScratch = Array.zeroCreate<float32> 256
+              GlyphScratchEntries = ResizeArray<BitmapGlyphEntry>()
+              GlyphScratchX = ResizeArray<int>()
+              GlyphScratchY = ResizeArray<int>() }
         let mutable softFb = Framebuffer.create 1 1 Color.black
         let mutable orthoBase = ortho 1.0f 1.0f
 
@@ -2547,10 +2639,10 @@ void main() {
 
             // Read GL pixels
             let fb = Framebuffer.create st.W st.H Color.black
-            let pixelBytes = Array.zeroCreate<byte> (st.W * st.H * 4)
-            let h = GCHandle.Alloc(pixelBytes, GCHandleType.Pinned)
-            try Gl.glReadPixels(0, 0, st.W, st.H, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, h.AddrOfPinnedObject())
-            finally h.Free()
+            let pixelBytes = ensureScratchBytes st (st.W * st.H * 4)
+            if pixelBytes.Length > 0 then
+                use p = fixed pixelBytes
+                Gl.glReadPixels(0, 0, st.W, st.H, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, NativeInterop.NativePtr.toNativeInt p)
 
             // GL reads bottom-up; flip and merge with software fallback
             let fpx = fb.Px.Span
@@ -2604,7 +2696,12 @@ void main() {
               TexCache = System.Collections.Generic.Dictionary<uint32[], TexCacheEntry>()
               FrameSerial = 0L; BgraUploadSupported = 0; ScratchBytes = null
               ScratchTex = 0; ScratchTexW = 0; ScratchTexH = 0
-              ScratchFbs = System.Collections.Generic.Dictionary<struct (int * int), System.Collections.Generic.Stack<Framebuffer>>() }
+              ScratchFbs = System.Collections.Generic.Dictionary<struct (int * int), System.Collections.Generic.Stack<Framebuffer>>()
+              RectScratch = Array.zeroCreate<float32> 12
+              VertScratch = Array.zeroCreate<float32> 256
+              GlyphScratchEntries = ResizeArray<BitmapGlyphEntry>()
+              GlyphScratchX = ResizeArray<int>()
+              GlyphScratchY = ResizeArray<int>() }
         let mutable softFb = Framebuffer.create w h { R = 0uy; G = 0uy; B = 0uy; A = 0uy }
         let mutable orthoBase = ortho (float32 w) (float32 h)
         let mutable colorTex = 0
@@ -2744,9 +2841,9 @@ void main() {
             // glReadPixels implicitly synchronizes prior GL commands; no redundant glFinish needed
             let fb = Framebuffer.create st.W st.H Color.black
             let pixelBytes = ensureScratchBytes st (st.W * st.H * 4)
-            let h = GCHandle.Alloc(pixelBytes, GCHandleType.Pinned)
-            try Gl.glReadPixels(0, 0, st.W, st.H, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, h.AddrOfPinnedObject())
-            finally h.Free()
+            if pixelBytes.Length > 0 then
+                use p = fixed pixelBytes
+                Gl.glReadPixels(0, 0, st.W, st.H, Gl.GL_RGBA, Gl.GL_UNSIGNED_BYTE, NativeInterop.NativePtr.toNativeInt p)
 
             // GL reads bottom-up; flip and merge with software fallback only when dirty
             let fpx = fb.Px.Span

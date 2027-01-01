@@ -1588,18 +1588,52 @@ module Raster =
                         else
                             let p0x = float p0.X
                             let p0y = float p0.Y
-                            coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
-                                if dirtyEnd >= dirtyStart then
-                                    let px = fb.Pixels
-                                    for y = row to nextRow - 1 do
-                                        let offset = y * fb.W + left
-                                        let pyDy = (float y - p0y) * dy
-                                        for x = dirtyStart to dirtyEnd do
-                                            let covered = coverage.[x]
-                                            if covered > 0.0 then
-                                                let tRaw = ((float (left + x) - p0x) * dx + pyDy) / len2
-                                                let c = sampleGradientStopsSorted sorted (applySpread spread tRaw)
-                                                px.[offset + x] <- blendPx (source c covered) px.[offset + x])
+                            if dy = 0.0 then
+                                let fullCoverage = float n
+                                let rowColors = Array.init w (fun x ->
+                                    sampleGradientStopsSorted sorted (applySpread spread (((float (left + x) - p0x) * dx) / len2)))
+                                let rowFullSrc = Array.init w (fun x -> source rowColors.[x] fullCoverage)
+                                coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
+                                    if dirtyEnd >= dirtyStart then
+                                        let px = fb.Pixels
+                                        for y = row to nextRow - 1 do
+                                            let offset = y * fb.W + left
+                                            for x = dirtyStart to dirtyEnd do
+                                                let covered = coverage.[x]
+                                                if covered > 0.0 then
+                                                    let src =
+                                                        if covered >= fullCoverage then rowFullSrc.[x]
+                                                        else source rowColors.[x] covered
+                                                    px.[offset + x] <- blendPx src px.[offset + x])
+                            elif dx = 0.0 then
+                                coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
+                                    if dirtyEnd >= dirtyStart then
+                                        let px = fb.Pixels
+                                        for y = row to nextRow - 1 do
+                                            let offset = y * fb.W + left
+                                            let c = sampleGradientStopsSorted sorted (applySpread spread (((float y - p0y) * dy) / len2))
+                                            let mutable last = 0.0
+                                            let mutable src = 0u
+                                            for x = dirtyStart to dirtyEnd do
+                                                let covered = coverage.[x]
+                                                if covered > 0.0 then
+                                                    if covered <> last then
+                                                        last <- covered
+                                                        src <- source c covered
+                                                    px.[offset + x] <- blendPx src px.[offset + x])
+                            else
+                                coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
+                                    if dirtyEnd >= dirtyStart then
+                                        let px = fb.Pixels
+                                        for y = row to nextRow - 1 do
+                                            let offset = y * fb.W + left
+                                            let pyDy = (float y - p0y) * dy
+                                            for x = dirtyStart to dirtyEnd do
+                                                let covered = coverage.[x]
+                                                if covered > 0.0 then
+                                                    let tRaw = ((float (left + x) - p0x) * dx + pyDy) / len2
+                                                    let c = sampleGradientStopsSorted sorted (applySpread spread tRaw)
+                                                    px.[offset + x] <- blendPx (source c covered) px.[offset + x])
                     | RadialGradient (center, radius, stops, spread) ->
                         let sorted = sortedStopsArray stops
                         let r = float radius
@@ -1681,33 +1715,49 @@ module Raster =
                             let focusY = float focus.Y
                             let fx = focusX - float center.X
                             let fy = focusY - float center.Y
-                            let cQuad = fx * fx + fy * fy - r * r
-                            coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
-                                if dirtyEnd >= dirtyStart then
-                                    let px = fb.Pixels
-                                    for y = row to nextRow - 1 do
-                                        let offset = y * fb.W + left
-                                        let dy = float y - focusY
-                                        let dy2 = dy * dy
-                                        let dyFy = dy * fy
-                                        for x = dirtyStart to dirtyEnd do
-                                            let covered = coverage.[x]
-                                            if covered > 0.0 then
-                                                let dx = float (left + x) - focusX
-                                                let a = dx * dx + dy2
-                                                let b = 2.0 * (dx * fx + dyFy)
-                                                let disc = b * b - 4.0 * a * cQuad
-                                                let tRaw =
-                                                    if disc < 0.0 || a < 1e-10 then
-                                                        sqrt a / r
-                                                    else
-                                                        let sq = sqrt disc
-                                                        let t1 = (-b + sq) / (2.0 * a)
-                                                        let t2 = (-b - sq) / (2.0 * a)
-                                                        let t = if t1 > 0.0 then t1 else t2
-                                                        if t > 0.0 then 1.0 / t else 0.0
-                                                let c = sampleGradientStopsSorted sorted (applySpread spread tRaw)
-                                                px.[offset + x] <- blendPx (source c covered) px.[offset + x])
+                            if fx = 0.0 && fy = 0.0 then
+                                coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
+                                    if dirtyEnd >= dirtyStart then
+                                        let px = fb.Pixels
+                                        for y = row to nextRow - 1 do
+                                            let offset = y * fb.W + left
+                                            let dy = float y - focusY
+                                            let dy2 = dy * dy
+                                            for x = dirtyStart to dirtyEnd do
+                                                let covered = coverage.[x]
+                                                if covered > 0.0 then
+                                                    let dx = float (left + x) - focusX
+                                                    let tRaw = sqrt (dx * dx + dy2) / r
+                                                    let c = sampleGradientStopsSorted sorted (applySpread spread tRaw)
+                                                    px.[offset + x] <- blendPx (source c covered) px.[offset + x])
+                            else
+                                let cQuad = fx * fx + fy * fy - r * r
+                                coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
+                                    if dirtyEnd >= dirtyStart then
+                                        let px = fb.Pixels
+                                        for y = row to nextRow - 1 do
+                                            let offset = y * fb.W + left
+                                            let dy = float y - focusY
+                                            let dy2 = dy * dy
+                                            let dyFy = dy * fy
+                                            for x = dirtyStart to dirtyEnd do
+                                                let covered = coverage.[x]
+                                                if covered > 0.0 then
+                                                    let dx = float (left + x) - focusX
+                                                    let a = dx * dx + dy2
+                                                    let b = 2.0 * (dx * fx + dyFy)
+                                                    let disc = b * b - 4.0 * a * cQuad
+                                                    let tRaw =
+                                                        if disc < 0.0 || a < 1e-10 then
+                                                            sqrt a / r
+                                                        else
+                                                            let sq = sqrt disc
+                                                            let t1 = (-b + sq) / (2.0 * a)
+                                                            let t2 = (-b - sq) / (2.0 * a)
+                                                            let t = if t1 > 0.0 then t1 else t2
+                                                            if t > 0.0 then 1.0 / t else 0.0
+                                                    let c = sampleGradientStopsSorted sorted (applySpread spread tRaw)
+                                                    px.[offset + x] <- blendPx (source c covered) px.[offset + x])
                     | _ ->
                         coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
                             if dirtyEnd >= dirtyStart then
@@ -4890,12 +4940,34 @@ module Raster =
             if fr <= (ixMax - ixMin) * 0.5 + 1e-6 && fr <= (iyMax - iyMin) * 0.5 + 1e-6
                && ixMin >= oMinX + 1.0 && ixMax <= oMaxX - 1.0
                && iyMin >= oMinY + 1.0 && iyMax <= oMaxY - 1.0 then
-                let key : HoleMaskKey = {
-                    Left = left; Top = top; W = w; H = h; AaSamples = aaSamples; FillRule = fillRule
-                    O0x = ox0; O0y = oy0; O1x = ox1; O1y = oy1
-                    I0x = float i0.X; I0y = float i0.Y; I1x = float i2.X; I1y = float i2.Y
-                    IR = fr }
-                ValueSome (struct (left, top, w, h, key, false))
+                let inline isInt v = abs v < 1e7 && floor v = v
+                let isCanonicalRounded =
+                    isInt ox0 && isInt oy0 && isInt ox1 && isInt oy1
+                    && isInt fr && isInt ixMin && isInt iyMin && isInt ixMax && isInt iyMax
+                    && float i0.Y = iyMin && float i1.Y = iyMin
+                    && float iTr.X = ixMax && float iR.X = ixMax
+                    && float i2.Y = iyMax && float iB.Y = iyMax
+                    && float iBl.X = ixMin && float iL.X = ixMin
+                    && iEnd.X = i0.X && iEnd.Y = i0.Y
+                    && float i0.X = ixMin + fr && float i1.X = ixMax - fr
+                    && float iTr.Y = iyMin + fr && float iR.Y = iyMax - fr
+                    && float i2.X = ixMax - fr && float iB.X = ixMin + fr
+                    && float iBl.Y = iyMax - fr && float iL.Y = iyMin + fr
+                if isCanonicalRounded then
+                    let fl, ft = float left, float top
+                    let key : HoleMaskKey = {
+                        Left = 0; Top = 0; W = w; H = h; AaSamples = aaSamples; FillRule = fillRule
+                        O0x = ox0 - fl; O0y = oy0 - ft; O1x = ox1 - fl; O1y = oy1 - ft
+                        I0x = ixMin - fl; I0y = iyMin - ft; I1x = ixMax - fl; I1y = iyMax - ft
+                        IR = fr }
+                    ValueSome (struct (left, top, w, h, key, true))
+                else
+                    let key : HoleMaskKey = {
+                        Left = left; Top = top; W = w; H = h; AaSamples = aaSamples; FillRule = fillRule
+                        O0x = ox0; O0y = oy0; O1x = ox1; O1y = oy1
+                        I0x = float i0.X; I0y = float i0.Y; I1x = float i2.X; I1y = float i2.Y
+                        IR = fr }
+                    ValueSome (struct (left, top, w, h, key, false))
             else
                 ValueNone
         | _ -> ValueNone
