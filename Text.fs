@@ -287,6 +287,17 @@ module Text =
                 None
         | BitmapFace _ -> None
 
+    let tryFontBBoxV (font: FontData) : struct (int * int * int * int) voption =
+        match font.Face with
+        | OutlineFace outline ->
+            let h = outline.OtFont.Head
+            let xMin, yMin, xMax, yMax = int h.XMin, int h.YMin, int h.XMax, int h.YMax
+            if h.UnitsPerEm > 0 && xMax > xMin && yMax > yMin then
+                ValueSome (struct (xMin, yMin, xMax, yMax))
+            else
+                ValueNone
+        | BitmapFace _ -> ValueNone
+
     // ── Outline conversion + cache ──
 
 #if FABLE_COMPILER

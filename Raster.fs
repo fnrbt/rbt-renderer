@@ -1156,13 +1156,22 @@ module Raster =
         System.Comparison<struct (float * int)>(fun struct (a, _) struct (b, _) -> compare a b)
 
     let private sortMaskHits (hits: ResizeArray<struct (float * int)>) =
-        if hits.Count = 2 then
+        let count = hits.Count
+        if count = 2 then
             let struct (x, _) as a = hits.[0]
             let struct (y, _) as b = hits.[1]
-            if compare x y > 0 then
+            if x > y then
                 hits.[0] <- b
                 hits.[1] <- a
-        elif hits.Count > 2 then hits.Sort compareMaskHits
+        elif count > 2 && count <= 16 then
+            for i = 1 to count - 1 do
+                let struct (kx, _) as key = hits.[i]
+                let mutable j = i - 1
+                while j >= 0 && (let struct (jx, _) = hits.[j] in jx > kx) do
+                    hits.[j + 1] <- hits.[j]
+                    j <- j - 1
+                hits.[j + 1] <- key
+        elif count > 16 then hits.Sort compareMaskHits
 #endif
 
     // Binary fills and clips sample y at pixel centers but include both
@@ -1244,8 +1253,21 @@ module Raster =
             coverage.[pxStart] <- coverage.[pxStart] + (ex - sx)
         else
             coverage.[pxStart] <- coverage.[pxStart] + (float (left + pxStart + 1) - sx)
-            for x = pxStart + 1 to pxEnd - 1 do
+            let mutable x = pxStart + 1
+#if !RBT && !FABLE_COMPILER
+            if System.Numerics.Vector.IsHardwareAccelerated then
+                let vw = System.Numerics.Vector<double>.Count
+                if pxEnd - x >= vw then
+                    let one = System.Numerics.Vector<double>.One
+                    let slice = System.Span<double>(coverage, x, pxEnd - x)
+                    let blocks = System.Runtime.InteropServices.MemoryMarshal.Cast<double, System.Numerics.Vector<double>>(slice)
+                    for b = 0 to blocks.Length - 1 do
+                        blocks.[b] <- blocks.[b] + one
+                    x <- x + blocks.Length * vw
+#endif
+            while x < pxEnd do
                 coverage.[x] <- coverage.[x] + 1.0
+                x <- x + 1
             if pxEnd < w then
                 coverage.[pxEnd] <- coverage.[pxEnd] + (ex - float (left + pxEnd))
 
@@ -1497,6 +1519,15 @@ module Raster =
         let bottom = int (ceil (min (float fb.H) maxY))
         struct (left, top, right - left, bottom - top)
 
+#if !RBT && !FABLE_COMPILER
+    type private LinearGradScratch =
+        { mutable Colors: Color[]
+          mutable FullSrc: uint32[] }
+
+    let private linearGradScratch =
+        new System.Threading.ThreadLocal<LinearGradScratch>(fun () -> { Colors = [||]; FullSrc = [||] })
+#endif
+
     let private scanlinePaintAA glyph (fb: Framebuffer) contours paint samples fillRule =
         match paint with
         | NoPaint -> ()
@@ -1590,6 +1621,41 @@ module Raster =
                             let p0y = float p0.Y
                             if dy = 0.0 then
                                 let fullCoverage = float n
+#if !RBT && !FABLE_COMPILER
+                                let gradScratch = linearGradScratch.Value
+                                if gradScratch.Colors.Length < w then
+                                    gradScratch.Colors <- Array.zeroCreate<Color> w
+                                    gradScratch.FullSrc <- Array.zeroCreate<uint32> w
+                                let rowColors = gradScratch.Colors
+                                let rowFullSrc = gradScratch.FullSrc
+                                for x = 0 to w - 1 do
+                                    let c = sampleGradientStopsSorted sorted (applySpread spread (((float (left + x) - p0x) * dx) / len2))
+                                    rowColors.[x] <- c
+                                    rowFullSrc.[x] <- source c fullCoverage
+                                coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
+                                    if dirtyEnd >= dirtyStart then
+                                        let px = fb.Pixels
+                                        let stride = fb.W
+                                        let mutable x = dirtyStart
+                                        while x <= dirtyEnd do
+                                            let covered = coverage.[x]
+                                            if covered >= fullCoverage then
+                                                let runStart = x
+                                                x <- x + 1
+                                                while x <= dirtyEnd && coverage.[x] >= fullCoverage do
+                                                    x <- x + 1
+                                                let runLen = x - runStart
+                                                let sRun = System.Span<uint32>(rowFullSrc, runStart, runLen)
+                                                for y = row to nextRow - 1 do
+                                                    blendRow sRun (px.Slice(y * stride + left + runStart, runLen))
+                                            else
+                                                if covered > 0.0 then
+                                                    let src = source rowColors.[x] covered
+                                                    for y = row to nextRow - 1 do
+                                                        let i = y * stride + left + x
+                                                        px.[i] <- blendPx src px.[i]
+                                                x <- x + 1)
+#else
                                 let rowColors = Array.init w (fun x ->
                                     sampleGradientStopsSorted sorted (applySpread spread (((float (left + x) - p0x) * dx) / len2)))
                                 let rowFullSrc = Array.init w (fun x -> source rowColors.[x] fullCoverage)
@@ -1605,22 +1671,55 @@ module Raster =
                                                         if covered >= fullCoverage then rowFullSrc.[x]
                                                         else source rowColors.[x] covered
                                                     px.[offset + x] <- blendPx src px.[offset + x])
+#endif
                             elif dx = 0.0 then
+                                let fullCoverage = float n
+#if !RBT && !FABLE_COMPILER
+                                let low = System.Numerics.Vector<uint16>(0x00ffus)
+                                let high = System.Numerics.Vector<uint16>(0xff00us)
+                                let bias = System.Numerics.Vector<uint16>(0x0080us)
+#endif
                                 coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
                                     if dirtyEnd >= dirtyStart then
                                         let px = fb.Pixels
+                                        let stride = fb.W
                                         for y = row to nextRow - 1 do
-                                            let offset = y * fb.W + left
+                                            let offset = y * stride + left
                                             let c = sampleGradientStopsSorted sorted (applySpread spread (((float y - p0y) * dy) / len2))
-                                            let mutable last = 0.0
-                                            let mutable src = 0u
-                                            for x = dirtyStart to dirtyEnd do
-                                                let covered = coverage.[x]
-                                                if covered > 0.0 then
-                                                    if covered <> last then
-                                                        last <- covered
-                                                        src <- source c covered
-                                                    px.[offset + x] <- blendPx src px.[offset + x])
+                                            if c.A <> 0uy then
+                                                let fullSrc = source c fullCoverage
+                                                let fullA = Pixel.a fullSrc
+#if !RBT && !FABLE_COMPILER
+                                                let inv = System.Numerics.Vector<uint16>(uint16 (255u - (fullSrc >>> 24)))
+                                                let sourceVec = System.Numerics.Vector.AsVectorUInt16(System.Numerics.Vector<uint32>(fullSrc))
+#endif
+                                                let mutable last = 0.0
+                                                let mutable src = 0u
+                                                let mutable x = dirtyStart
+                                                while x <= dirtyEnd do
+                                                    let covered = coverage.[x]
+                                                    if covered >= fullCoverage then
+                                                        let runStart = x
+                                                        x <- x + 1
+                                                        while x <= dirtyEnd && coverage.[x] >= fullCoverage do
+                                                            x <- x + 1
+                                                        let runLen = x - runStart
+                                                        if fullA = 255uy then
+                                                            Framebuffer.fill fb (offset + runStart) runLen fullSrc
+                                                        elif fullA > 0uy then
+#if !RBT && !FABLE_COMPILER
+                                                            blendSpan (px.Slice(offset + runStart, runLen)) fullSrc low high bias inv sourceVec
+#else
+                                                            for k = 0 to runLen - 1 do
+                                                                px.[offset + runStart + k] <- blendPx fullSrc px.[offset + runStart + k]
+#endif
+                                                    else
+                                                        if covered > 0.0 then
+                                                            if covered <> last then
+                                                                last <- covered
+                                                                src <- source c covered
+                                                            px.[offset + x] <- blendPx src px.[offset + x]
+                                                        x <- x + 1)
                             else
                                 coverageRuns left top w (top + h - 1) contours n fillRule (fun row nextRow coverage dirtyStart dirtyEnd ->
                                     if dirtyEnd >= dirtyStart then
@@ -2048,17 +2147,33 @@ module Raster =
         (u + (u >>> 8)) >>> 8
 
 #if !RBT && !FABLE_COMPILER
+    let private glyphAlphaMask128 = Vector128.Create(0xFF000000u)
+    let private glyphRbMask128 = Vector128.Create(0x00FF00FFu)
+    let private glyphFullAlpha128 = Vector128.Create(255u)
+    let private glyphLow16_128 = Vector128.Create(0x00FFus)
+    let private glyphHigh16_128 = Vector128.Create(0xFF00us)
+    let private glyphBias16_128 = Vector128.Create(0x0080us)
+    let private glyphZero128 = Vector128<uint32>.Zero
+
     type private GlyphSolidLut =
         { mutable Valid: bool
           mutable ColorKey: uint32
           mutable RowOffset: int
+          mutable Full: uint32
+          mutable Fa: uint32
+          mutable FullVec: Vector128<uint32>
+          mutable FullVec16: Vector128<uint16>
+          mutable FullInv16: Vector128<uint16>
           Table: uint32[] }
 
     let private glyphSolidLut =
         new System.Threading.ThreadLocal<GlyphSolidLut>(fun () ->
-            { Valid = false; ColorKey = 0u; RowOffset = 0; Table = Array.zeroCreate<uint32> 256 })
+            { Valid = false; ColorKey = 0u; RowOffset = 0
+              Full = 0u; Fa = 0u
+              FullVec = Vector128<uint32>.Zero; FullVec16 = Vector128<uint16>.Zero; FullInv16 = Vector128<uint16>.Zero
+              Table = Array.zeroCreate<uint32> 256 })
 
-    let private getGlyphSolidLut (color: Color) (rowOffset: int) (opaqueSrc: uint32) : uint32[] =
+    let private getGlyphSolidLut (color: Color) (rowOffset: int) (opaqueSrc: uint32) : GlyphSolidLut =
         let state = glyphSolidLut.Value
         let key = Pixel.pack color.B color.G color.R color.A
         if not state.Valid || state.ColorKey <> key || state.RowOffset <> rowOffset then
@@ -2074,13 +2189,21 @@ module Raster =
                 else
                     let ai = int outA
                     tbl.[a] <- Pixel.pack (byte (shiftDiv255 (cb * ai))) (byte (shiftDiv255 (cg * ai))) (byte (shiftDiv255 (cr * ai))) outA
+            let full = tbl.[255]
+            let fa = full >>> 24
+            let fullVec = Vector128.Create(full)
+            state.Full <- full
+            state.Fa <- fa
+            state.FullVec <- fullVec
+            state.FullVec16 <- fullVec.AsUInt16()
+            state.FullInv16 <- Vector128.Create(uint16 (255u - fa))
             state.ColorKey <- key
             state.RowOffset <- rowOffset
             state.Valid <- true
-        state.Table
+        state
 
     let private blitGlyphSolidPreparedLut (px: System.Span<uint32>) (fbW: int) (fbH: int)
-                                          (bmp: GlyphBitmap) (dstX: int) (dstY: int) (lut: uint32[]) =
+                                          (bmp: GlyphBitmap) (dstX: int) (dstY: int) (lutState: GlyphSolidLut) =
         let left = dstX + bmp.BearingX
         let top = dstY + bmp.BearingY
         if left > -bmp.W && left < fbW && top > -bmp.H && top < fbH then
@@ -2088,25 +2211,19 @@ module Raster =
             let lastCol = min (bmp.W - 1) (fbW - 1 - left)
             let len = lastCol - firstCol + 1
             let mask = bmp.Alpha
-            let full = lut.[255]
-            let fa = full >>> 24
-            let alphaMask = Vector128.Create(0xFF000000u)
-            let rbMask = Vector128.Create(0x00FF00FFu)
-            let fullAlpha = Vector128.Create(255u)
-            let low16 = Vector128.Create(0x00FFus)
-            let high16 = Vector128.Create(0xFF00us)
-            let bias16 = Vector128.Create(0x0080us)
-            let zero = Vector128<uint32>.Zero
-            let fullVec = Vector128.Create(full)
-            let fullVec16 = fullVec.AsUInt16()
-            let fullInv16 = Vector128.Create(uint16 (255u - fa))
+            let lut = lutState.Table
+            let fa = lutState.Fa
+            let fullVec = lutState.FullVec
+            let fullVec16 = lutState.FullVec16
+            let fullInv16 = lutState.FullInv16
+            let useSimd = Vector128.IsHardwareAccelerated && len >= 4
             for row = max 0 (-top) to min (bmp.H - 1) (fbH - 1 - top) do
                 let maskRow = row * bmp.W + firstCol
                 let dstRow = (top + row) * fbW + left + firstCol
                 let mSpan = System.ReadOnlySpan<byte>(mask, maskRow, len)
                 let dSpan = px.Slice(dstRow, len)
                 let mutable col = 0
-                if Vector128.IsHardwareAccelerated && len >= 4 then
+                if useSimd then
                     let dBlocks = System.Runtime.InteropServices.MemoryMarshal.Cast<uint32, Vector128<uint32>>(dSpan)
                     for b = 0 to dBlocks.Length - 1 do
                         let off = b * 4
@@ -2117,8 +2234,8 @@ module Raster =
                                 dBlocks.[b] <- fullVec
                             elif fa <> 0u then
                                 let d16 = dBlocks.[b].AsUInt16()
-                                let br = let v = (d16 &&& low16) * fullInv16 + bias16 in (v + (v >>> 8)) >>> 8
-                                let ga = let v = (d16 >>> 8) * fullInv16 + bias16 in (v + (v >>> 8)) &&& high16
+                                let br = let v = (d16 &&& glyphLow16_128) * fullInv16 + glyphBias16_128 in (v + (v >>> 8)) >>> 8
+                                let ga = let v = (d16 >>> 8) * fullInv16 + glyphBias16_128 in (v + (v >>> 8)) &&& glyphHigh16_128
                                 dBlocks.[b] <- (fullVec16 + (br ||| ga)).AsUInt32()
                         else
                             let s = Vector128.Create(
@@ -2126,19 +2243,19 @@ module Raster =
                                 lut.[int ((m4 >>> 8) &&& 0xFFu)],
                                 lut.[int ((m4 >>> 16) &&& 0xFFu)],
                                 lut.[int (m4 >>> 24)])
-                            let alpha = s &&& alphaMask
-                            if Vector128.EqualsAll(alpha, alphaMask) then
+                            let alpha = s &&& glyphAlphaMask128
+                            if Vector128.EqualsAll(alpha, glyphAlphaMask128) then
                                 dBlocks.[b] <- s
-                            elif not (Vector128.EqualsAll(alpha, zero)) then
+                            elif not (Vector128.EqualsAll(alpha, glyphZero128)) then
                                 let d = dBlocks.[b]
-                                let inv = fullAlpha - (s >>> 24)
+                                let inv = glyphFullAlpha128 - (s >>> 24)
                                 let inv16 = (inv ||| (inv <<< 16)).AsUInt16()
                                 let inline scale (pair: Vector128<uint32>) =
-                                    let biased = pair.AsUInt16() * inv16 + bias16
+                                    let biased = pair.AsUInt16() * inv16 + glyphBias16_128
                                     ((biased + (biased >>> 8)) >>> 8).AsUInt32()
-                                let rb = (s &&& rbMask) + scale (d &&& rbMask)
-                                let ag = ((s >>> 8) &&& rbMask) + scale ((d >>> 8) &&& rbMask)
-                                let hidden = Vector128.Equals(alpha, zero)
+                                let rb = (s &&& glyphRbMask128) + scale (d &&& glyphRbMask128)
+                                let ag = ((s >>> 8) &&& glyphRbMask128) + scale ((d >>> 8) &&& glyphRbMask128)
+                                let hidden = Vector128.Equals(alpha, glyphZero128)
                                 dBlocks.[b] <- Vector128.ConditionalSelect(hidden, d, rb ||| (ag <<< 8))
                     col <- dBlocks.Length * 4
                 while col < len do
@@ -3669,12 +3786,30 @@ module Raster =
 #endif
 
 #if !RBT
-    let private glyphRunBmpScratch = new System.Threading.ThreadLocal<GlyphBitmap option[]>(fun () -> [||])
-    let private glyphRunHitScratch = new System.Threading.ThreadLocal<bool[]>(fun () -> [||])
-    let private glyphRunDstXScratch = new System.Threading.ThreadLocal<int[]>(fun () -> [||])
-    let private glyphRunDstYScratch = new System.Threading.ThreadLocal<int[]>(fun () -> [||])
-    let private glyphRunSubXScratch = new System.Threading.ThreadLocal<int[]>(fun () -> [||])
-    let private glyphRunSubYScratch = new System.Threading.ThreadLocal<int[]>(fun () -> [||])
+    type private GlyphRunScratch =
+        { mutable Bmps: GlyphBitmap option[]
+          mutable Hits: bool[]
+          mutable DstXs: int[]
+          mutable DstYs: int[]
+          mutable SubXs: int[]
+          mutable SubYs: int[]
+          mutable GlyphIds: int[] }
+
+    let private glyphRunScratch =
+        new System.Threading.ThreadLocal<GlyphRunScratch>(fun () ->
+            { Bmps = [||]; Hits = [||]; DstXs = [||]; DstYs = [||]; SubXs = [||]; SubYs = [||]; GlyphIds = [||] })
+
+    let private ensureGlyphRunScratch (needed: int) : GlyphRunScratch =
+        let s = glyphRunScratch.Value
+        if s.Bmps.Length < needed then
+            s.Bmps <- Array.zeroCreate<GlyphBitmap option> needed
+            s.Hits <- Array.zeroCreate<bool> needed
+            s.DstXs <- Array.zeroCreate<int> needed
+            s.DstYs <- Array.zeroCreate<int> needed
+            s.SubXs <- Array.zeroCreate<int> needed
+            s.SubYs <- Array.zeroCreate<int> needed
+            s.GlyphIds <- Array.zeroCreate<int> needed
+        s
 #endif
 
     let private drawGlyphs (fb: Framebuffer) (m: Matrix3x2) aaSamples (origin: Vec2) (runs: Text.GlyphRun list) paint =
@@ -3685,9 +3820,13 @@ module Raster =
             | Solid c -> true, c, TextCoverage.row c * 256, Pixel.pack c.B c.G c.R 255uy
             | _ -> false, Color.black, 0, 0u
 #if !RBT && !FABLE_COMPILER
-        let solidLut =
-            if isSolid then getGlyphSolidLut solidColor solidRowOffset solidOpaqueSrc
-            else [||]
+        let mutable hasSolidLut = false
+        let mutable solidLut : GlyphSolidLut = Unchecked.defaultof<GlyphSolidLut>
+        let inline ensureSolidLut () =
+            if not hasSolidLut then
+                solidLut <- getGlyphSolidLut solidColor solidRowOffset solidOpaqueSrc
+                hasSolidLut <- true
+            solidLut
 #endif
         let ox, oy = float origin.X, float origin.Y
         let oxDx = ox + m.DX
@@ -3723,8 +3862,8 @@ module Raster =
             let mutable bBot = 0.0
 #if !RBT
             if pureTrans && ppem >= 1 && ppem <= 128 && run.Glyphs.Length > 0 then
-                match Text.tryFontBBox run.Font with
-                | Some (struct (fxMin, fyMin, fxMax, fyMax)) ->
+                match Text.tryFontBBoxV run.Font with
+                | ValueSome (struct (fxMin, fyMin, fxMax, fyMax)) ->
                     let s = run.FontSize / Text.unitsPerEm run.Font
                     let pad = 4.0
                     let bl = float fxMin * s - pad
@@ -3754,7 +3893,7 @@ module Raster =
                         bRight <- br
                         bTop <- bt
                         bBot <- bb
-                | None -> ()
+                | ValueNone -> ()
 #endif
             if not runVisible then ()
             elif useBitmapCache && run.Glyphs.Length > 0 then
@@ -3762,79 +3901,93 @@ module Raster =
                 let glyphs = run.Glyphs
                 let count = glyphs.Length
                 let fontHash = Text.fontId run.Font
-                let mutable bmps = glyphRunBmpScratch.Value
-                let mutable hits = glyphRunHitScratch.Value
-                let mutable dstXs = glyphRunDstXScratch.Value
-                let mutable dstYs = glyphRunDstYScratch.Value
-                let mutable subXs = glyphRunSubXScratch.Value
-                let mutable subYs = glyphRunSubYScratch.Value
-                if bmps.Length < count then
-                    bmps <- Array.zeroCreate<GlyphBitmap option> count
-                    hits <- Array.zeroCreate<bool> count
-                    dstXs <- Array.zeroCreate<int> count
-                    dstYs <- Array.zeroCreate<int> count
-                    subXs <- Array.zeroCreate<int> count
-                    subYs <- Array.zeroCreate<int> count
-                    glyphRunBmpScratch.Value <- bmps
-                    glyphRunHitScratch.Value <- hits
-                    glyphRunDstXScratch.Value <- dstXs
-                    glyphRunDstYScratch.Value <- dstYs
-                    glyphRunSubXScratch.Value <- subXs
-                    glyphRunSubYScratch.Value <- subYs
                 let l1 = getGlyphL1 ()
                 let slots = l1.Slots
-                let mutable l1MissCount = 0
-                for i = 0 to count - 1 do
+                let px = fb.Pixels
+                let mutable missIdx = -1
+                let mutable i = 0
+                while missIdx < 0 && i < count do
                     let g = glyphs.[i]
                     let wx = oxDx + g.X
                     let wy = oyDy + g.Y
-                    if hasBBox && (wy - bBot <= 0.0 || wy - bTop >= fbHf || wx + bRight <= 0.0 || wx + bLeft >= fbWf) then
-                        bmps.[i] <- None
-                        hits.[i] <- true
-                    else
+                    if not (hasBBox && (wy - bBot <= 0.0 || wy - bTop >= fbHf || wx + bRight <= 0.0 || wx + bLeft >= fbWf)) then
                         let dstX = int (floor wx)
                         let dstY = int (floor wy)
                         let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
                         let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
-                        dstXs.[i] <- dstX
-                        dstYs.[i] <- dstY
-                        subXs.[i] <- subX
-                        subYs.[i] <- subY
                         let key = { FontHash = fontHash; GlyphId = g.GlyphId; Ppem = ppem; SubX = subX; SubY = subY; AaSamples = cacheSamples }
-                        let slot = glyphL1Slot key
-                        let entry = slots.[slot]
+                        let entry = slots.[glyphL1Slot key]
                         if entry.Valid && entry.Key = key then
-                            bmps.[i] <- entry.Bmp
-                            hits.[i] <- true
+                            match entry.Bmp with
+#if !FABLE_COMPILER
+                            | Some bmp ->
+                                if isSolid then blitGlyphSolidPreparedLut px fbW fbH bmp dstX dstY (ensureSolidLut ())
+                                else blitGlyphPaint fb bmp dstX dstY paint'
+#else
+                            | Some bmp ->
+                                if isSolid then blitGlyphSolidPrepared px fbW fbH bmp dstX dstY solidRowOffset solidColor solidOpaqueSrc
+                                else blitGlyphPaint fb bmp dstX dstY paint'
+#endif
+                            | None -> ()
                         else
-                            hits.[i] <- false
-                            l1MissCount <- l1MissCount + 1
-                if l1MissCount > 0 then
+                            missIdx <- i
+                    if missIdx < 0 then i <- i + 1
+                if missIdx >= 0 then
+                    let rem = count - missIdx
+                    let sc = ensureGlyphRunScratch rem
+                    let bmps = sc.Bmps
+                    let hits = sc.Hits
+                    let dstXs = sc.DstXs
+                    let dstYs = sc.DstYs
+                    let subXs = sc.SubXs
+                    let subYs = sc.SubYs
+                    let gids = sc.GlyphIds
+                    for k = 0 to rem - 1 do
+                        let g = glyphs.[missIdx + k]
+                        let wx = oxDx + g.X
+                        let wy = oyDy + g.Y
+                        if hasBBox && (wy - bBot <= 0.0 || wy - bTop >= fbHf || wx + bRight <= 0.0 || wx + bLeft >= fbWf) then
+                            bmps.[k] <- None
+                            hits.[k] <- true
+                        else
+                            let dstX = int (floor wx)
+                            let dstY = int (floor wy)
+                            let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
+                            let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
+                            dstXs.[k] <- dstX
+                            dstYs.[k] <- dstY
+                            subXs.[k] <- subX
+                            subYs.[k] <- subY
+                            gids.[k] <- g.GlyphId
+                            let key = { FontHash = fontHash; GlyphId = g.GlyphId; Ppem = ppem; SubX = subX; SubY = subY; AaSamples = cacheSamples }
+                            let entry = slots.[glyphL1Slot key]
+                            if entry.Valid && entry.Key = key then
+                                bmps.[k] <- entry.Bmp
+                                hits.[k] <- true
+                            else
+                                hits.[k] <- false
                     let mutable missCount = 0
                     lock glyphCacheLock (fun () ->
-                        for i = 0 to count - 1 do
-                            if not hits.[i] then
-                                let g = glyphs.[i]
-                                let key = { FontHash = fontHash; GlyphId = g.GlyphId; Ppem = ppem; SubX = subXs.[i]; SubY = subYs.[i]; AaSamples = cacheSamples }
+                        for k = 0 to rem - 1 do
+                            if not hits.[k] then
+                                let key = { FontHash = fontHash; GlyphId = gids.[k]; Ppem = ppem; SubX = subXs.[k]; SubY = subYs.[k]; AaSamples = cacheSamples }
                                 let mutable entry : GlyphBitmap option = None
                                 if glyphBitmapCache.TryGetValue(key, &entry) then
-                                    bmps.[i] <- entry
-                                    hits.[i] <- true
+                                    bmps.[k] <- entry
+                                    hits.[k] <- true
                                     slots.[glyphL1Slot key] <- { Key = key; Bmp = entry; Valid = true }
                                 else
                                     missCount <- missCount + 1)
                     if missCount > 0 then
-                        for i = 0 to count - 1 do
-                            if not hits.[i] then
-                                let g = glyphs.[i]
-                                bmps.[i] <- rasterizeGlyphBitmap run.Font g.GlyphId ppem subXs.[i] subYs.[i] cacheSamples
+                        for k = 0 to rem - 1 do
+                            if not hits.[k] then
+                                bmps.[k] <- rasterizeGlyphBitmap run.Font gids.[k] ppem subXs.[k] subYs.[k] cacheSamples
                         lock glyphCacheLock (fun () ->
-                            for i = 0 to count - 1 do
-                                if not hits.[i] then
-                                    let g = glyphs.[i]
-                                    let key = { FontHash = fontHash; GlyphId = g.GlyphId; Ppem = ppem; SubX = subXs.[i]; SubY = subYs.[i]; AaSamples = cacheSamples }
+                            for k = 0 to rem - 1 do
+                                if not hits.[k] then
+                                    let key = { FontHash = fontHash; GlyphId = gids.[k]; Ppem = ppem; SubX = subXs.[k]; SubY = subYs.[k]; AaSamples = cacheSamples }
                                     if not (glyphBitmapCache.ContainsKey key) then
-                                        let glyph = bmps.[i]
+                                        let glyph = bmps.[k]
                                         let cost = match glyph with Some bmp -> max 1 bmp.ByteSize | None -> 256
                                         if glyphCacheTotalBytes + cost > glyphCacheBudget then
                                             glyphBitmapCache.Clear()
@@ -3846,26 +3999,27 @@ module Raster =
                         if l1.Gen <> genNow then
                             System.Array.Clear(slots, 0, GlyphL1Size)
                             l1.Gen <- genNow
-                        for i = 0 to count - 1 do
-                            if not hits.[i] then
-                                let g = glyphs.[i]
-                                let key = { FontHash = fontHash; GlyphId = g.GlyphId; Ppem = ppem; SubX = subXs.[i]; SubY = subYs.[i]; AaSamples = cacheSamples }
-                                slots.[glyphL1Slot key] <- { Key = key; Bmp = bmps.[i]; Valid = true }
-                if isSolid then
-                    let px = fb.Pixels
-                    for i = 0 to count - 1 do
-                        match bmps.[i] with
+                        for k = 0 to rem - 1 do
+                            if not hits.[k] then
+                                let key = { FontHash = fontHash; GlyphId = gids.[k]; Ppem = ppem; SubX = subXs.[k]; SubY = subYs.[k]; AaSamples = cacheSamples }
+                                slots.[glyphL1Slot key] <- { Key = key; Bmp = bmps.[k]; Valid = true }
+                    if isSolid then
 #if !FABLE_COMPILER
-                        | Some bmp -> blitGlyphSolidPreparedLut px fbW fbH bmp dstXs.[i] dstYs.[i] solidLut
-#else
-                        | Some bmp -> blitGlyphSolidPrepared px fbW fbH bmp dstXs.[i] dstYs.[i] solidRowOffset solidColor solidOpaqueSrc
+                        let lut = ensureSolidLut ()
 #endif
-                        | None -> ()
-                else
-                    for i = 0 to count - 1 do
-                        match bmps.[i] with
-                        | Some bmp -> blitGlyphPaint fb bmp dstXs.[i] dstYs.[i] paint'
-                        | None -> ()
+                        for k = 0 to rem - 1 do
+                            match bmps.[k] with
+#if !FABLE_COMPILER
+                            | Some bmp -> blitGlyphSolidPreparedLut px fbW fbH bmp dstXs.[k] dstYs.[k] lut
+#else
+                            | Some bmp -> blitGlyphSolidPrepared px fbW fbH bmp dstXs.[k] dstYs.[k] solidRowOffset solidColor solidOpaqueSrc
+#endif
+                            | None -> ()
+                    else
+                        for k = 0 to rem - 1 do
+                            match bmps.[k] with
+                            | Some bmp -> blitGlyphPaint fb bmp dstXs.[k] dstYs.[k] paint'
+                            | None -> ()
 #else
                 let px = fb.Pixels
                 for g in run.Glyphs do
@@ -3905,7 +4059,7 @@ module Raster =
                         | Some bmp ->
                             if isSolid then
 #if !RBT && !FABLE_COMPILER
-                                blitGlyphSolidPreparedLut fb.Pixels fbW fbH bmp dstX dstY solidLut
+                                blitGlyphSolidPreparedLut fb.Pixels fbW fbH bmp dstX dstY (ensureSolidLut ())
 #else
                                 blitGlyphSolidPrepared fb.Pixels fbW fbH bmp dstX dstY solidRowOffset solidColor solidOpaqueSrc
 #endif
@@ -3928,6 +4082,264 @@ module Raster =
                             if not outline.IsEmpty then
                                 let s = run.FontSize / Text.unitsPerEm run.Font
                                 let segs = outline |> List.map (Text.translatePathSeg (ox + g.X) (oy + g.Y) s >> transformPathSeg m)
+                                let contours = flattenPath segs |> darkenGlyph deviceSize
+                                fillGlyphAA fb contours paint' cacheSamples
+#endif
+
+#if !RBT && !FABLE_COMPILER
+    /// Zero-allocation solid glyph run draw directly from CmdBufView spans (OpCode 36).
+    let private drawGlyphsSpan (fb: Framebuffer) (m: Matrix3x2) aaSamples
+                               (font: Text.FontData) (fontSize: float)
+                               (idsSpan: System.ReadOnlySpan<uint16>)
+                               (posSpan: System.ReadOnlySpan<float>)
+                               (color: Color) =
+        let count = idsSpan.Length
+        if color.A = 0uy || count = 0 then () else
+        let solidRowOffset = TextCoverage.row color * 256
+        let solidOpaqueSrc = Pixel.pack color.B color.G color.R 255uy
+        let mutable hasSolidLut = false
+        let mutable solidLut : GlyphSolidLut = Unchecked.defaultof<GlyphSolidLut>
+        let inline ensureSolidLut () =
+            if not hasSolidLut then
+                solidLut <- getGlyphSolidLut color solidRowOffset solidOpaqueSrc
+                hasSolidLut <- true
+            solidLut
+        let dx = m.DX
+        let dy = m.DY
+        let fbW = fb.W
+        let fbH = fb.H
+        let fbWf = float fbW
+        let fbHf = float fbH
+        let pureTrans = isPureTranslation m
+        let snapY = fontSize >= 4.0 && fontSize <= 48.0 && pureTrans
+        let cacheSamples = if aaSamples > 0 then aaSamples else 4
+        let ppem = int (round fontSize)
+        let exactBitmapSize =
+            match font.Face with
+            | Text.BitmapFace _ -> true
+            | Text.OutlineFace _ -> fontSize = float ppem
+        let useBitmapCache = pureTrans && exactBitmapSize && ppem >= 1 && ppem <= 128
+        let deviceSize = fontSize * sqrt (m.M21 * m.M21 + m.M22 * m.M22)
+        let cacheFractional = not exactBitmapSize && pureTrans && ppem >= 1 && ppem <= 128
+        let mutable runVisible = true
+        let mutable hasBBox = false
+        let mutable bLeft = 0.0
+        let mutable bRight = 0.0
+        let mutable bTop = 0.0
+        let mutable bBot = 0.0
+        if pureTrans && ppem >= 1 && ppem <= 128 then
+            match Text.tryFontBBoxV font with
+            | ValueSome (struct (fxMin, fyMin, fxMax, fyMax)) ->
+                let s = fontSize / Text.unitsPerEm font
+                let pad = 4.0
+                let bl = float fxMin * s - pad
+                let br = float fxMax * s + pad
+                let bt = float fyMax * s + pad
+                let bb = float fyMin * s - pad
+                let mutable minGX = posSpan.[0]
+                let mutable maxGX = minGX
+                let mutable minGY = posSpan.[1]
+                let mutable maxGY = minGY
+                let mutable lastGy = minGY
+                let mutable lastSnapped =
+                    if snapY then System.Math.Round(minGY + dy, System.MidpointRounding.AwayFromZero) - dy
+                    else minGY
+                if snapY then
+                    minGY <- lastSnapped
+                    maxGY <- lastSnapped
+                for i = 1 to count - 1 do
+                    let gx = posSpan.[i * 2]
+                    let gyRaw = posSpan.[i * 2 + 1]
+                    let gy =
+                        if snapY then
+                            if gyRaw = lastGy then lastSnapped
+                            else
+                                let sy = System.Math.Round(gyRaw + dy, System.MidpointRounding.AwayFromZero) - dy
+                                lastGy <- gyRaw
+                                lastSnapped <- sy
+                                sy
+                        else gyRaw
+                    if gx < minGX then minGX <- gx
+                    if gx > maxGX then maxGX <- gx
+                    if gy < minGY then minGY <- gy
+                    if gy > maxGY then maxGY <- gy
+                let topMin = dy + minGY - bt
+                let botMax = dy + maxGY - bb
+                let leftMin = dx + minGX + bl
+                let rightMax = dx + maxGX + br
+                if botMax <= 0.0 || topMin >= fbHf || rightMax <= 0.0 || leftMin >= fbWf then
+                    runVisible <- false
+                else
+                    hasBBox <- true
+                    bLeft <- bl
+                    bRight <- br
+                    bTop <- bt
+                    bBot <- bb
+            | ValueNone -> ()
+        if not runVisible then ()
+        elif useBitmapCache then
+            let fontHash = Text.fontId font
+            let l1 = getGlyphL1 ()
+            let slots = l1.Slots
+            let px = fb.Pixels
+            let mutable lastGy = System.Double.NaN
+            let mutable lastSnapped = 0.0
+            let mutable missIdx = -1
+            let mutable i = 0
+            while missIdx < 0 && i < count do
+                let gx = posSpan.[i * 2]
+                let gyRaw = posSpan.[i * 2 + 1]
+                let gy =
+                    if snapY then
+                        if gyRaw = lastGy then lastSnapped
+                        else
+                            let sy = System.Math.Round(gyRaw + dy, System.MidpointRounding.AwayFromZero) - dy
+                            lastGy <- gyRaw
+                            lastSnapped <- sy
+                            sy
+                    else gyRaw
+                let wx = dx + gx
+                let wy = dy + gy
+                if not (hasBBox && (wy - bBot <= 0.0 || wy - bTop >= fbHf || wx + bRight <= 0.0 || wx + bLeft >= fbWf)) then
+                    let dstX = int (floor wx)
+                    let dstY = int (floor wy)
+                    let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
+                    let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
+                    let gid = int idsSpan.[i]
+                    let key = { FontHash = fontHash; GlyphId = gid; Ppem = ppem; SubX = subX; SubY = subY; AaSamples = cacheSamples }
+                    let entry = slots.[glyphL1Slot key]
+                    if entry.Valid && entry.Key = key then
+                        match entry.Bmp with
+                        | Some bmp -> blitGlyphSolidPreparedLut px fbW fbH bmp dstX dstY (ensureSolidLut ())
+                        | None -> ()
+                    else
+                        missIdx <- i
+                if missIdx < 0 then i <- i + 1
+            if missIdx >= 0 then
+                let rem = count - missIdx
+                let sc = ensureGlyphRunScratch rem
+                let bmps = sc.Bmps
+                let hits = sc.Hits
+                let dstXs = sc.DstXs
+                let dstYs = sc.DstYs
+                let subXs = sc.SubXs
+                let subYs = sc.SubYs
+                let gids = sc.GlyphIds
+                let mutable mLastGy = System.Double.NaN
+                let mutable mLastSnapped = 0.0
+                for k = 0 to rem - 1 do
+                    let idx = missIdx + k
+                    let gx = posSpan.[idx * 2]
+                    let gyRaw = posSpan.[idx * 2 + 1]
+                    let gy =
+                        if snapY then
+                            if gyRaw = mLastGy then mLastSnapped
+                            else
+                                let sy = System.Math.Round(gyRaw + dy, System.MidpointRounding.AwayFromZero) - dy
+                                mLastGy <- gyRaw
+                                mLastSnapped <- sy
+                                sy
+                        else gyRaw
+                    let wx = dx + gx
+                    let wy = dy + gy
+                    if hasBBox && (wy - bBot <= 0.0 || wy - bTop >= fbHf || wx + bRight <= 0.0 || wx + bLeft >= fbWf) then
+                        bmps.[k] <- None
+                        hits.[k] <- true
+                    else
+                        let dstX = int (floor wx)
+                        let dstY = int (floor wy)
+                        let subX = int (floor ((wx - float dstX) * 4.0)) |> max 0 |> min 3
+                        let subY = int (floor ((wy - float dstY) * 4.0)) |> max 0 |> min 3
+                        let gid = int idsSpan.[idx]
+                        dstXs.[k] <- dstX
+                        dstYs.[k] <- dstY
+                        subXs.[k] <- subX
+                        subYs.[k] <- subY
+                        gids.[k] <- gid
+                        let key = { FontHash = fontHash; GlyphId = gid; Ppem = ppem; SubX = subX; SubY = subY; AaSamples = cacheSamples }
+                        let entry = slots.[glyphL1Slot key]
+                        if entry.Valid && entry.Key = key then
+                            bmps.[k] <- entry.Bmp
+                            hits.[k] <- true
+                        else
+                            hits.[k] <- false
+                let mutable missCount = 0
+                lock glyphCacheLock (fun () ->
+                    for k = 0 to rem - 1 do
+                        if not hits.[k] then
+                            let key = { FontHash = fontHash; GlyphId = gids.[k]; Ppem = ppem; SubX = subXs.[k]; SubY = subYs.[k]; AaSamples = cacheSamples }
+                            let mutable entry : GlyphBitmap option = None
+                            if glyphBitmapCache.TryGetValue(key, &entry) then
+                                bmps.[k] <- entry
+                                hits.[k] <- true
+                                slots.[glyphL1Slot key] <- { Key = key; Bmp = entry; Valid = true }
+                            else
+                                missCount <- missCount + 1)
+                if missCount > 0 then
+                    for k = 0 to rem - 1 do
+                        if not hits.[k] then
+                            bmps.[k] <- rasterizeGlyphBitmap font gids.[k] ppem subXs.[k] subYs.[k] cacheSamples
+                    lock glyphCacheLock (fun () ->
+                        for k = 0 to rem - 1 do
+                            if not hits.[k] then
+                                let key = { FontHash = fontHash; GlyphId = gids.[k]; Ppem = ppem; SubX = subXs.[k]; SubY = subYs.[k]; AaSamples = cacheSamples }
+                                if not (glyphBitmapCache.ContainsKey key) then
+                                    let glyph = bmps.[k]
+                                    let cost = match glyph with Some bmp -> max 1 bmp.ByteSize | None -> 256
+                                    if glyphCacheTotalBytes + cost > glyphCacheBudget then
+                                        glyphBitmapCache.Clear()
+                                        glyphCacheTotalBytes <- 0
+                                        System.Threading.Interlocked.Increment(&glyphCacheGen) |> ignore
+                                    glyphBitmapCache.[key] <- glyph
+                                    glyphCacheTotalBytes <- glyphCacheTotalBytes + cost)
+                    let genNow = System.Threading.Volatile.Read(&glyphCacheGen)
+                    if l1.Gen <> genNow then
+                        System.Array.Clear(slots, 0, GlyphL1Size)
+                        l1.Gen <- genNow
+                    for k = 0 to rem - 1 do
+                        if not hits.[k] then
+                            let key = { FontHash = fontHash; GlyphId = gids.[k]; Ppem = ppem; SubX = subXs.[k]; SubY = subYs.[k]; AaSamples = cacheSamples }
+                            slots.[glyphL1Slot key] <- { Key = key; Bmp = bmps.[k]; Valid = true }
+                let lut = ensureSolidLut ()
+                for k = 0 to rem - 1 do
+                    match bmps.[k] with
+                    | Some bmp -> blitGlyphSolidPreparedLut px fbW fbH bmp dstXs.[k] dstYs.[k] lut
+                    | None -> ()
+        else
+            let paint' = Solid color
+            let mutable lastGy = System.Double.NaN
+            let mutable lastSnapped = 0.0
+            for i = 0 to count - 1 do
+                let gx = posSpan.[i * 2]
+                let gyRaw = posSpan.[i * 2 + 1]
+                let gy =
+                    if snapY then
+                        if gyRaw = lastGy then lastSnapped
+                        else
+                            let sy = System.Math.Round(gyRaw + dy, System.MidpointRounding.AwayFromZero) - dy
+                            lastGy <- gyRaw
+                            lastSnapped <- sy
+                            sy
+                    else gyRaw
+                let mutable visible = true
+                if hasBBox then
+                    let wx = dx + gx
+                    let wy = dy + gy
+                    if wy - bBot <= 0.0 || wy - bTop >= fbHf || wx + bRight <= 0.0 || wx + bLeft >= fbWf then
+                        visible <- false
+                if visible then
+                    let gid = int idsSpan.[i]
+                    if cacheFractional then
+                        let run : Text.GlyphRun = { Font = font; FontSize = fontSize; Glyphs = [||]; Direction = Rbt.Shaper.Shaper.LeftToRight }
+                        drawFractionalGlyph fb m cacheSamples run gid gx gy paint'
+                    else
+                        match Text.tryGlyphBitmap font gid ppem with
+                        | Some bmp -> blitGlyphTransformed fb (fromTextBitmapGlyph bmp) gx gy m paint'
+                        | None ->
+                            let outline = Text.glyphOutline font gid
+                            if not outline.IsEmpty then
+                                let s = fontSize / Text.unitsPerEm font
+                                let segs = outline |> List.map (Text.translatePathSeg gx gy s >> transformPathSeg m)
                                 let contours = flattenPath segs |> darkenGlyph deviceSize
                                 fillGlyphAA fb contours paint' cacheSamples
 #endif
@@ -3966,9 +4378,17 @@ module Raster =
         System.Array.Clear(pixels, 0, area)
         scanlineFill (Framebuffer.ofArray pixels w h) (flattenPath shifted) color EvenOdd
         blurInPlace pixels w h radius
-        let mask = buildClipMask w h (flattenPath original) EvenOdd
-        for i = 0 to area - 1 do
-            if (mask.[i] > 0uy) <> inset then pixels.[i] <- 0u
+        if not inset then
+            binarySpans w h (flattenPath original) EvenOdd (fun row left right ->
+#if RBT || FABLE_COMPILER
+                Array.fill pixels (row * w + left) (right - left + 1) 0u)
+#else
+                System.Array.Clear(pixels, row * w + left, right - left + 1))
+#endif
+        else
+            let mask = buildClipMask w h (flattenPath original) EvenOdd
+            for i = 0 to area - 1 do
+                if mask.[i] = 0uy then pixels.[i] <- 0u
 
     let private rasterShadow w h radius color inset shifted original =
         let pixels = Array.zeroCreate<uint32> (w * h)
@@ -4039,14 +4459,18 @@ module Raster =
     /// Returns (pixels, pooledArrayOrNull). When pooledArrayOrNull is non-null, caller
     /// must return it to ArrayPool<uint32>.Shared after blending.
     let private shadowPixels (w: int) (h: int) (radius: int) (color: Color) (inset: bool)
-                             (rectOnly: bool) (oCr: float) (sCr: float) (m: Matrix3x2)
-                             (shifted: PathSeg list) (original: PathSeg list) : struct (uint32[] * uint32[]) =
+                             (canonical: bool)
+                             (ox0: float) (oy0: float) (ox1: float) (oy1: float) (oCr: float)
+                             (sx0: float) (sy0: float) (sx1: float) (sy1: float) (sCr: float)
+                             (m: Matrix3x2)
+                             (buildPaths: unit -> struct (PathSeg list * PathSeg list)) : struct (uint32[] * uint32[]) =
         // Budget clipped variants by area (8 MiB); cap single entries at 2 MiB.
         let area64 = int64 w * int64 h
         if area64 <= 0L then
             struct ([||], null)
         elif radius <= 0 || area64 > 524_288L then
             let area = int area64
+            let struct (shifted, original) = buildPaths ()
             if area <= 1_048_576 then
                 let mutable buf = shadowScratch.Value
                 if buf.Length < area then
@@ -4060,21 +4484,39 @@ module Raster =
                 struct (buf, buf)
         else
             let area = int area64
-            let struct (ox0, oy0, ox1, oy1) =
-                match original with
-                | [ MoveTo p0; _; LineTo p2; _; Close ] -> struct (float p0.X, float p0.Y, float p2.X, float p2.Y)
-                | _ -> exactPathBounds original
-            let struct (sx0, sy0, sx1, sy1) =
-                match shifted with
-                | [ MoveTo p0; _; LineTo p2; _; Close ] -> struct (float p0.X, float p0.Y, float p2.X, float p2.Y)
-                | _ -> exactPathBounds shifted
+            let mutable built = false
+            let mutable shiftedCached : PathSeg list = []
+            let mutable originalCached : PathSeg list = []
+            let inline ensurePaths () =
+                if not built then
+                    let struct (s, o) = buildPaths ()
+                    shiftedCached <- s
+                    originalCached <- o
+                    built <- true
             let key : BoxShadowKey =
-                { CropW = w; CropH = h; BlurRadius = radius
-                  ColorPacked = Pixel.pack color.B color.G color.R color.A
-                  Inset = inset; RectOnly = rectOnly
-                  Ox0 = ox0; Oy0 = oy0; Ox1 = ox1; Oy1 = oy1; OCr = oCr
-                  Sx0 = sx0; Sy0 = sy0; Sx1 = sy1; Sy1 = sy1; SCr = sCr
-                  M11 = m.M11; M12 = m.M12; M21 = m.M21; M22 = m.M22 }
+                if canonical then
+                    { CropW = w; CropH = h; BlurRadius = radius
+                      ColorPacked = Pixel.pack color.B color.G color.R color.A
+                      Inset = inset; RectOnly = true
+                      Ox0 = ox0; Oy0 = oy0; Ox1 = ox1; Oy1 = oy1; OCr = oCr
+                      Sx0 = sx0; Sy0 = sy0; Sx1 = sx1; Sy1 = sy1; SCr = sCr
+                      M11 = m.M11; M12 = m.M12; M21 = m.M21; M22 = m.M22 }
+                else
+                    ensurePaths ()
+                    let struct (pox0, poy0, pox1, poy1) =
+                        match originalCached with
+                        | [ MoveTo p0; _; LineTo p2; _; Close ] -> struct (float p0.X, float p0.Y, float p2.X, float p2.Y)
+                        | _ -> exactPathBounds originalCached
+                    let struct (psx0, psy0, psx1, psy1) =
+                        match shiftedCached with
+                        | [ MoveTo p0; _; LineTo p2; _; Close ] -> struct (float p0.X, float p0.Y, float p2.X, float p2.Y)
+                        | _ -> exactPathBounds shiftedCached
+                    { CropW = w; CropH = h; BlurRadius = radius
+                      ColorPacked = Pixel.pack color.B color.G color.R color.A
+                      Inset = inset; RectOnly = false
+                      Ox0 = pox0; Oy0 = poy0; Ox1 = pox1; Oy1 = poy1; OCr = oCr
+                      Sx0 = psx0; Sy0 = psy0; Sx1 = psx1; Sy1 = psy1; SCr = sCr
+                      M11 = m.M11; M12 = m.M12; M21 = m.M21; M22 = m.M22 }
             let state = shadowCache.Value
             let mutable bucket = Unchecked.defaultof<ResizeArray<ShadowCacheEntry>>
             let mutable hit : uint32[] = null
@@ -4082,12 +4524,13 @@ module Raster =
                 let mutable i = 0
                 while isNull hit && i < bucket.Count do
                     let entry = bucket.[i]
-                    if entry.Pixels.Length = area && (rectOnly || (entry.Shifted = shifted && entry.Original = original)) then
+                    if entry.Pixels.Length = area && (canonical || (ensurePaths (); entry.Shifted = shiftedCached && entry.Original = originalCached)) then
                         hit <- entry.Pixels
                     i <- i + 1
             if not (isNull hit) then
                 struct (hit, null)
             else
+                ensurePaths ()
                 while state.Order.Count > 0 && (state.EntryCount >= 64 || state.TotalPixels + area > 2_097_152) do
                     let oldItem = state.Order.Dequeue()
                     let mutable oldBucket = Unchecked.defaultof<ResizeArray<ShadowCacheEntry>>
@@ -4103,8 +4546,8 @@ module Raster =
                             state.TotalPixels <- state.TotalPixels - oldItem.Entry.Pixels.Length
                             if oldBucket.Count = 0 then
                                 state.Map.Remove oldItem.Key |> ignore
-                let pixels = rasterShadow w h radius color inset shifted original
-                let newEntry = { Shifted = shifted; Original = original; Pixels = pixels }
+                let pixels = rasterShadow w h radius color inset shiftedCached originalCached
+                let newEntry = { Shifted = shiftedCached; Original = originalCached; Pixels = pixels }
                 if not (state.Map.TryGetValue(key, &bucket)) then
                     bucket <- ResizeArray<ShadowCacheEntry>(1)
                     state.Map.[key] <- bucket
@@ -4186,9 +4629,63 @@ module Raster =
             if coverage = 255 then dst.[i] <- src.[i]
             elif coverage > 0 then dst.[i] <- coveredPixel src.[i] dst.[i] coverage
             i <- i + 1
+
+    /// Blends premultiplied shadow pixels `src` over `dst` modulated by `mask`,
+    /// bit-exact with: if a > 0 && cov > 0 then let s = blendPx sc dst in if cov = 255 then s else coveredPixel s dst cov.
+    let private blendShadowMaskedRow (src: System.Span<uint32>) (dst: System.Span<uint32>) (mask: System.ReadOnlySpan<byte>) =
+        let len = mask.Length
+        let mutable i = 0
+        if Vector256.IsHardwareAccelerated && len >= 8 then
+            let alphaMask = Vector256.Create(0xFF000000u)
+            let rbMask = Vector256.Create(0x00FF00FFu)
+            let fullAlpha = Vector256.Create(255u)
+            let bias16 = Vector256.Create(0x0080us)
+            let zero = Vector256<uint32>.Zero
+            let sBlocks = System.Runtime.InteropServices.MemoryMarshal.Cast<uint32, Vector256<uint32>>(src.Slice(0, len))
+            let dBlocks = System.Runtime.InteropServices.MemoryMarshal.Cast<uint32, Vector256<uint32>>(dst.Slice(0, len))
+            for b = 0 to sBlocks.Length - 1 do
+                let off = b * 8
+                let m8 = System.Runtime.InteropServices.MemoryMarshal.Read<uint64>(mask.Slice(off, 8))
+                if m8 = 0UL then ()
+                elif m8 = 0xFFFFFFFFFFFFFFFFUL then
+                    let s = sBlocks.[b]
+                    let alpha = s &&& alphaMask
+                    if Vector256.EqualsAll(alpha, alphaMask) then
+                        dBlocks.[b] <- s
+                    elif not (Vector256.EqualsAll(alpha, zero)) then
+                        let d = dBlocks.[b]
+                        let inv = fullAlpha - (s >>> 24)
+                        let inv16 = (inv ||| (inv <<< 16)).AsUInt16()
+                        let inline scale (pair: Vector256<uint32>) =
+                            let biased = pair.AsUInt16() * inv16 + bias16
+                            ((biased + (biased >>> 8)) >>> 8).AsUInt32()
+                        let rb = (s &&& rbMask) + scale (d &&& rbMask)
+                        let ag = ((s >>> 8) &&& rbMask) + scale ((d >>> 8) &&& rbMask)
+                        let hidden = Vector256.Equals(alpha, zero)
+                        dBlocks.[b] <- Vector256.ConditionalSelect(hidden, d, rb ||| (ag <<< 8))
+                else
+                    for k = 0 to 7 do
+                        let idx = off + k
+                        let sc = src.[idx]
+                        if Pixel.a sc > 0uy then
+                            let coverage = int mask.[idx]
+                            if coverage <> 0 then
+                                let d = dst.[idx]
+                                let blended = blendPx sc d
+                                dst.[idx] <- if coverage = 255 then blended else coveredPixel blended d coverage
+            i <- sBlocks.Length * 8
+        while i < len do
+            let sc = src.[i]
+            if Pixel.a sc > 0uy then
+                let coverage = int mask.[i]
+                if coverage <> 0 then
+                    let d = dst.[i]
+                    let blended = blendPx sc d
+                    dst.[i] <- if coverage = 255 then blended else coveredPixel blended d coverage
+            i <- i + 1
 #endif
 
-    let private drawShadow (fb: Framebuffer) m (clip: (int * int * int * int * byte[]) option) cmd =
+    let private drawShadow (fb: Framebuffer) (m: Matrix3x2) (clip: (int * int * int * int * byte[]) option) cmd =
         match cmd with
         | BoxShadow (_, _, _, _, _, color, _, _) when color.A = 0uy -> ()
         | BoxShadow (r, offsetX, offsetY, blurRadius, spread, color, inset, cornerRadius) ->
@@ -4204,19 +4701,59 @@ module Raster =
                     let adj = if inset then float cr - spreadF else float cr + spreadF
                     max 0.0 adj
                 | None -> 0.0
-            let shadowPath =
-                if shadowCr > 0.0 then roundedRectPath shadowRect (shadowCr * 1.0<px>) |> List.map (transformPathSeg m)
+            let inline isOk v = v > -1e15 && v < 1e15
+            let rawOrigCr = match cornerRadius with Some cr -> float cr | None -> 0.0
+            let canonical =
+                m.M12 = 0.0 && m.M21 = 0.0
+                && float r.Size.X >= 0.0 && float r.Size.Y >= 0.0
+                && float shadowRect.Size.X >= 0.0 && float shadowRect.Size.Y >= 0.0
+                && rawOrigCr >= 0.0
+                && isOk m.M11 && isOk m.M22 && isOk m.DX && isOk m.DY
+                && isOk (float r.Pos.X) && isOk (float r.Pos.Y) && isOk (float r.Size.X) && isOk (float r.Size.Y)
+                && isOk (float shadowRect.Pos.X) && isOk (float shadowRect.Pos.Y)
+                && isOk (float shadowRect.Size.X) && isOk (float shadowRect.Size.Y)
+                && isOk offsetX && isOk offsetY
+            let shadowBounds, origBounds, buildFullPaths =
+                if canonical then
+                    let sr0x = m.M11 * float shadowRect.Pos.X + m.DX + offsetX
+                    let sr0y = m.M22 * float shadowRect.Pos.Y + m.DY + offsetY
+                    let sr1x = m.M11 * (float shadowRect.Pos.X + float shadowRect.Size.X) + m.DX + offsetX
+                    let sr1y = m.M22 * (float shadowRect.Pos.Y + float shadowRect.Size.Y) + m.DY + offsetY
+                    let or0x = m.M11 * float r.Pos.X + m.DX
+                    let or0y = m.M22 * float r.Pos.Y + m.DY
+                    let or1x = m.M11 * (float r.Pos.X + float r.Size.X) + m.DX
+                    let or1y = m.M22 * (float r.Pos.Y + float r.Size.Y) + m.DY
+                    let sb = Some (int (floor (min sr0x sr1x)), int (floor (min sr0y sr1y)), int (ceil (max sr0x sr1x)), int (ceil (max sr0y sr1y)))
+                    let ob = Some (int (floor (min or0x or1x)), int (floor (min or0y or1y)), int (ceil (max or0x or1x)), int (ceil (max or0y or1y)))
+                    let build () =
+                        let sp =
+                            if shadowCr > 0.0 then roundedRectPath shadowRect (shadowCr * 1.0<px>) |> List.map (transformPathSeg m)
+                            else
+                                let (p0, p1, p2, p3) = transformRect m shadowRect
+                                [ MoveTo p0; LineTo p1; LineTo p2; LineTo p3; Close ]
+                        let op =
+                            match cornerRadius with
+                            | Some cr -> roundedRectPath r cr |> List.map (transformPathSeg m)
+                            | None ->
+                                let (p0, p1, p2, p3) = transformRect m r
+                                [ MoveTo p0; LineTo p1; LineTo p2; LineTo p3; Close ]
+                        struct (sp |> List.map (translatePathSeg offsetX offsetY), op)
+                    sb, ob, build
                 else
-                    let (p0, p1, p2, p3) = transformRect m shadowRect
-                    [ MoveTo p0; LineTo p1; LineTo p2; LineTo p3; Close ]
-            let origPath =
-                match cornerRadius with
-                | Some cr -> roundedRectPath r cr |> List.map (transformPathSeg m)
-                | None ->
-                    let (p0, p1, p2, p3) = transformRect m r
-                    [ MoveTo p0; LineTo p1; LineTo p2; LineTo p3; Close ]
-            let shiftedShadowPath = shadowPath |> List.map (translatePathSeg offsetX offsetY)
-            match pathBounds shiftedShadowPath with
+                    let shadowPath =
+                        if shadowCr > 0.0 then roundedRectPath shadowRect (shadowCr * 1.0<px>) |> List.map (transformPathSeg m)
+                        else
+                            let (p0, p1, p2, p3) = transformRect m shadowRect
+                            [ MoveTo p0; LineTo p1; LineTo p2; LineTo p3; Close ]
+                    let origPath =
+                        match cornerRadius with
+                        | Some cr -> roundedRectPath r cr |> List.map (transformPathSeg m)
+                        | None ->
+                            let (p0, p1, p2, p3) = transformRect m r
+                            [ MoveTo p0; LineTo p1; LineTo p2; LineTo p3; Close ]
+                    let shiftedShadowPath = shadowPath |> List.map (translatePathSeg offsetX offsetY)
+                    pathBounds shiftedShadowPath, pathBounds origPath, (fun () -> struct (shiftedShadowPath, origPath))
+            match shadowBounds with
             | None -> ()
             | Some (sx0, sy0, sx1, sy1) ->
                 let pad = max 0 (blurRadius * 3)
@@ -4232,7 +4769,7 @@ module Raster =
                 let insetVisible =
                     if not inset then true
                     else
-                        match pathBounds origPath with
+                        match origBounds with
                         | None -> false
                         | Some (ox0, oy0, ox1, oy1) -> ox1 > bx0 && ox0 < bx1 && oy1 > by0 && oy0 < by1
                 if bx1 > bx0 && by1 > by0 && insetVisible then
@@ -4257,15 +4794,34 @@ module Raster =
                     let cropH = cropY1 - cropY0
                     if cropW > 0 && cropH > 0 then
                         let local = translatePathSeg (float -cropX0) (float -cropY0)
-                        let shifted = List.map local shiftedShadowPath
-                        let original = List.map local origPath
+                        let buildLocalPaths () =
+                            let struct (ssp, op) = buildFullPaths ()
+                            struct (List.map local ssp, List.map local op)
 #if RBT || FABLE_COMPILER
+                        let struct (shifted, original) = buildLocalPaths ()
                         let pixels = rasterShadow cropW cropH blurRadius color inset shifted original
                         let pooled : uint32[] = null
 #else
-                        let rectOnly = shadowCr = 0.0 && cornerRadius.IsNone && m.M12 = 0.0 && m.M21 = 0.0
-                        let oCr = match cornerRadius with Some cr -> float cr | None -> 0.0
-                        let struct (pixels, pooled) = shadowPixels cropW cropH blurRadius color inset rectOnly oCr shadowCr m shifted original
+                        let fcx, fcy = float -cropX0, float -cropY0
+                        let oCrClamped =
+                            if canonical then min rawOrigCr (min (float r.Size.X * 0.5) (float r.Size.Y * 0.5))
+                            else rawOrigCr
+                        let sCrClamped =
+                            if canonical then min shadowCr (min (float shadowRect.Size.X * 0.5) (float shadowRect.Size.Y * 0.5))
+                            else shadowCr
+                        let ox0 = if canonical then (m.M11 * float r.Pos.X + m.DX) + fcx else 0.0
+                        let oy0 = if canonical then (m.M22 * float r.Pos.Y + m.DY) + fcy else 0.0
+                        let ox1 = if canonical then (m.M11 * (float r.Pos.X + float r.Size.X) + m.DX) + fcx else 0.0
+                        let oy1 = if canonical then (m.M22 * (float r.Pos.Y + float r.Size.Y) + m.DY) + fcy else 0.0
+                        let lSx0 = if canonical then (m.M11 * float shadowRect.Pos.X + m.DX + offsetX) + fcx else 0.0
+                        let lSy0 = if canonical then (m.M22 * float shadowRect.Pos.Y + m.DY + offsetY) + fcy else 0.0
+                        let lSx1 = if canonical then (m.M11 * (float shadowRect.Pos.X + float shadowRect.Size.X) + m.DX + offsetX) + fcx else 0.0
+                        let lSy1 = if canonical then (m.M22 * (float shadowRect.Pos.Y + float shadowRect.Size.Y) + m.DY + offsetY) + fcy else 0.0
+                        let struct (pixels, pooled) =
+                            shadowPixels cropW cropH blurRadius color inset canonical
+                                ox0 oy0 ox1 oy1 oCrClamped
+                                lSx0 lSy0 lSx1 lSy1 sCrClamped
+                                m buildLocalPaths
 #endif
                         try
                             let fpx = fb.Pixels
@@ -4275,6 +4831,14 @@ module Raster =
                             let xEnd = bx1 - cropX0 - 1
                             match clip with
                             | None ->
+#if !RBT && !FABLE_COMPILER
+                                let runLen = xEnd - xStart + 1
+                                let pSpan = System.Span<uint32>(pixels)
+                                for y = yStart to yEnd do
+                                    let sStart = y * cropW + xStart
+                                    let dStart = (cropY0 + y) * fb.W + cropX0 + xStart
+                                    blendRow (pSpan.Slice(sStart, runLen)) (fpx.Slice(dStart, runLen))
+#else
                                 for y = yStart to yEnd do
                                     let srcRow = y * cropW
                                     let dstRow = (cropY0 + y) * fb.W + cropX0
@@ -4283,8 +4847,18 @@ module Raster =
                                         if Pixel.a sc > 0uy then
                                             let i = dstRow + x
                                             fpx.[i] <- blendPx sc fpx.[i]
+#endif
                             | Some (cl, ct, cw, _ch, mask) ->
                                 // Inside [bx0, bx1) x [by0, by1), clip coords (u, v) are always in bounds.
+#if !RBT && !FABLE_COMPILER
+                                let runLen = xEnd - xStart + 1
+                                let pSpan = System.Span<uint32>(pixels)
+                                for y = yStart to yEnd do
+                                    let sStart = y * cropW + xStart
+                                    let dStart = (cropY0 + y) * fb.W + cropX0 + xStart
+                                    let mStart = (cropY0 + y - ct) * cw + (cropX0 - cl) + xStart
+                                    blendShadowMaskedRow (pSpan.Slice(sStart, runLen)) (fpx.Slice(dStart, runLen)) (System.ReadOnlySpan<byte>(mask, mStart, runLen))
+#else
                                 for y = yStart to yEnd do
                                     let srcRow = y * cropW
                                     let dstRow = (cropY0 + y) * fb.W + cropX0
@@ -4298,6 +4872,7 @@ module Raster =
                                                 let dst = fpx.[i]
                                                 let src = blendPx sc dst
                                                 fpx.[i] <- if coverage = 255 then src else coveredPixel src dst coverage
+#endif
                         finally
 #if !RBT && !FABLE_COMPILER
                             if not (isNull pooled) then
@@ -4667,10 +5242,28 @@ module Raster =
                                     mixBilinear c00 c10 c01 c11 fx fy
                             out.[at + i] <- blendPx pixel out.[at + i]
                 else
-                    for i = 0 to width - 1 do
-                        let left = lefts.[i]
-                        if left >= 0 then
-                            dpx.[row + i] <- blendPx spx.[top + left] dpx.[row + i]
+#if !RBT && !FABLE_COMPILER
+                    if not (pixelsOverlap spx dpx) then
+                        let mutable i = 0
+                        while i < width do
+                            let l0 = lefts.[i]
+                            if l0 < 0 then
+                                i <- i + 1
+                            else
+                                let spanStart = i
+                                let mutable prev = l0
+                                i <- i + 1
+                                while i < width && lefts.[i] = prev + 1 do
+                                    prev <- prev + 1
+                                    i <- i + 1
+                                let spanLen = i - spanStart
+                                blendRow (spx.Slice(top + l0, spanLen)) (dpx.Slice(row + spanStart, spanLen))
+                    else
+#endif
+                        for i = 0 to width - 1 do
+                            let left = lefts.[i]
+                            if left >= 0 then
+                                dpx.[row + i] <- blendPx spx.[top + left] dpx.[row + i]
 #if !RBT && !FABLE_COMPILER
                 if retain then
                     cache.SampleYs.[slot] <- sampleY
@@ -4692,86 +5285,6 @@ module Raster =
             not (pixelsOverlap src.Pixels target.Pixels)
         | _ -> false
 
-    // Grow bounds (left, top, right, bottom) by the device pixels a command can
-    // touch. False if that is not simple to tell. The limit keeps rounding far
-    // below the pixel of padding that copyBounds adds.
-    let rec private addBounds (bounds: float[]) (m: Matrix3x2) cmd =
-        let small v = abs v < 1e9 // false for NaN
-        let add x0 y0 x1 y1 =
-            bounds.[0] <- min bounds.[0] (min x0 x1)
-            bounds.[1] <- min bounds.[1] (min y0 y1)
-            bounds.[2] <- max bounds.[2] (max x0 x1)
-            bounds.[3] <- max bounds.[3] (max y0 y1)
-            small x0 && small y0 && small x1 && small y1
-        match cmd with
-        | Group (xform, _, cmds) ->
-            let combined = Matrix3x2.multiply xform m
-            cmds |> List.forall (addBounds bounds combined)
-        | FillRect (r, _) | FillRoundedRect (r, _, _) | FillRoundedRect4 (r, _, _, _, _, _) | DrawImage (_, _, r, _) when m.M12 = 0.0 && m.M21 = 0.0 ->
-            let p, _, q, _ = transformRect m r
-            small m.DX && small m.DY && small (float r.Pos.X) && small (float r.Pos.Y)
-            && small (float r.Size.X) && small (float r.Size.Y)
-            && add (float p.X) (float p.Y) (float q.X) (float q.Y)
-        | Blit (src, pos, _) ->
-            // A blit is never scaled.
-            let p = Matrix3x2.transformVec2 m pos
-            add (float p.X) (float p.Y) (float p.X + float src.W) (float p.Y + float src.H)
-        | DrawGlyphs (origin, runs, _) when m.M12 = 0.0 && m.M21 = 0.0 ->
-            let ox, oy = float origin.X, float origin.Y
-            if not (small ox && small oy && small m.M11 && small m.M22 && small m.DX && small m.DY) then false
-            else
-                let mutable ok = true
-                let mutable rList = runs
-                while ok && not rList.IsEmpty do
-                    let run = rList.Head
-                    rList <- rList.Tail
-                    let ppem = int (round run.FontSize)
-                    if ppem < 1 || ppem > 128 then
-                        ok <- false
-                    else
-                        let glyphs = run.Glyphs
-                        if glyphs.Length > 0 then
-                            match Text.tryFontBBox run.Font with
-                            | None -> ok <- false
-                            | Some (struct (fxMin, fyMin, fxMax, fyMax)) ->
-                                let s = run.FontSize / Text.unitsPerEm run.Font
-                                let pad = 4.0
-                                let mutable minGX = glyphs.[0].X
-                                let mutable maxGX = minGX
-                                let mutable minGY = glyphs.[0].Y
-                                let mutable maxGY = minGY
-                                for i = 1 to glyphs.Length - 1 do
-                                    let g = glyphs.[i]
-                                    if g.X < minGX then minGX <- g.X
-                                    if g.X > maxGX then maxGX <- g.X
-                                    if g.Y < minGY then minGY <- g.Y
-                                    if g.Y > maxGY then maxGY <- g.Y
-                                let lx0 = ox + minGX + float fxMin * s
-                                let lx1 = ox + maxGX + float fxMax * s
-                                let ly0 = oy + minGY - float fyMax * s
-                                let ly1 = oy + maxGY - float fyMin * s
-                                let dx0 = m.M11 * lx0 + m.DX
-                                let dx1 = m.M11 * lx1 + m.DX
-                                let dy0 = m.M22 * ly0 + m.DY
-                                let dy1 = m.M22 * ly1 + m.DY
-                                if not (add (min dx0 dx1 - pad) (min dy0 dy1 - pad) (max dx0 dx1 + pad) (max dy0 dy1 + pad)) then
-                                    ok <- false
-                ok
-        | _ -> false
-
-    // The part of a w x h clip layer that must be copied in and out.
-    let private copyBounds (m: Matrix3x2) w h (cmds: Cmd list) =
-        let bounds = [| infinity; infinity; -infinity; -infinity |]
-        if not cmds.IsEmpty && cmds |> List.forall (addBounds bounds m) then
-            let clamp (size: int) (v: float) = int (max 0.0 (min (float size) v))
-            let left, top = clamp w (floor bounds.[0] - 1.0), clamp h (floor bounds.[1] - 1.0)
-            let right, bottom = clamp w (ceil bounds.[2] + 1.0), clamp h (ceil bounds.[3] + 1.0)
-            struct (left, top, right - left, bottom - top)
-        else struct (0, 0, w, h)
-
-    let private copyBlock (src: Framebuffer) sx sy (dst: Framebuffer) dx dy w h =
-        for row = 0 to h - 1 do
-            Framebuffer.blit src ((sy + row) * src.W + sx) dst ((dy + row) * dst.W + dx) w
 #endif
 
     let inline private isFiniteSmall (v: float) = v > -1e15 && v < 1e15 // false for NaN / +/-Inf
@@ -4856,6 +5369,221 @@ module Raster =
             if style'.Join = Miter then max 1.5 style'.MiterLimit
             else 1.5 // covers Square cap sqrt(2) * hw and Round cap/join
         hw * mult + 2.0
+
+#if !RBT && !FABLE_COMPILER
+    // Grow bounds (left, top, right, bottom) by the device pixels a command can
+    // touch. False if that is not simple to tell. The limit keeps rounding far
+    // below the pixel of padding that copyBounds adds.
+    let rec private addBounds (bounds: float[]) (m: Matrix3x2) cmd =
+        let inline small v = abs v < 1e9 // false for NaN
+        let inline smallMatrix () =
+            small m.M11 && small m.M12 && small m.M21 && small m.M22 && small m.DX && small m.DY
+        let inline add x0 y0 x1 y1 =
+            bounds.[0] <- min bounds.[0] (min x0 x1)
+            bounds.[1] <- min bounds.[1] (min y0 y1)
+            bounds.[2] <- max bounds.[2] (max x0 x1)
+            bounds.[3] <- max bounds.[3] (max y0 y1)
+            small x0 && small y0 && small x1 && small y1
+        let inline addLocalAabb lx0 ly0 lx1 ly1 pad =
+            if not (smallMatrix () && small lx0 && small ly0 && small lx1 && small ly1 && small pad) then false
+            elif m.M12 = 0.0 && m.M21 = 0.0 then
+                let x0 = m.M11 * lx0 + m.DX
+                let x1 = m.M11 * lx1 + m.DX
+                let y0 = m.M22 * ly0 + m.DY
+                let y1 = m.M22 * ly1 + m.DY
+                add (min x0 x1 - pad) (min y0 y1 - pad) (max x0 x1 + pad) (max y0 y1 + pad)
+            else
+                let x00 = m.M11 * lx0 + m.M21 * ly0 + m.DX
+                let y00 = m.M12 * lx0 + m.M22 * ly0 + m.DY
+                let x10 = m.M11 * lx1 + m.M21 * ly0 + m.DX
+                let y10 = m.M12 * lx1 + m.M22 * ly0 + m.DY
+                let x01 = m.M11 * lx0 + m.M21 * ly1 + m.DX
+                let y01 = m.M12 * lx0 + m.M22 * ly1 + m.DY
+                let x11 = m.M11 * lx1 + m.M21 * ly1 + m.DX
+                let y11 = m.M12 * lx1 + m.M22 * ly1 + m.DY
+                let minX = min (min x00 x10) (min x01 x11)
+                let maxX = max (max x00 x10) (max x01 x11)
+                let minY = min (min y00 y10) (min y01 y11)
+                let maxY = max (max y00 y10) (max y01 y11)
+                add (minX - pad) (minY - pad) (maxX + pad) (maxY + pad)
+        match cmd with
+        | Group (xform, _, cmds) ->
+            let combined = Matrix3x2.multiply xform m
+            cmds |> List.forall (addBounds bounds combined)
+        | FillRect (r, _) | FillRoundedRect (r, _, _) | FillRoundedRect4 (r, _, _, _, _, _) | DrawImage (_, _, r, _) when m.M12 = 0.0 && m.M21 = 0.0 ->
+            let p, _, q, _ = transformRect m r
+            small m.DX && small m.DY && small (float r.Pos.X) && small (float r.Pos.Y)
+            && small (float r.Size.X) && small (float r.Size.Y)
+            && add (float p.X) (float p.Y) (float q.X) (float q.Y)
+        | FillPath (segs, _, _) ->
+            match trySegsLocalBounds segs with
+            | ValueNone -> false
+            | ValueSome (struct (lx0, ly0, lx1, ly1)) ->
+                if lx0 > lx1 || ly0 > ly1 then true
+                else addLocalAabb lx0 ly0 lx1 ly1 1.0
+        | StrokePath (segs, style) ->
+            let style' = strokeStyleInDeviceSpace m style
+            let pad = strokePad style'
+            match trySegsLocalBounds segs with
+            | ValueNone -> false
+            | ValueSome (struct (lx0, ly0, lx1, ly1)) ->
+                if lx0 > lx1 || ly0 > ly1 then true
+                else addLocalAabb lx0 ly0 lx1 ly1 pad
+        | StrokeRoundedRect (r, _, style) | StrokeRoundedRect4 (r, _, _, _, _, style) ->
+            let style' = strokeStyleInDeviceSpace m style
+            let pad = strokePad style'
+            let x0, y0 = float r.Pos.X, float r.Pos.Y
+            let x1, y1 = x0 + float r.Size.X, y0 + float r.Size.Y
+            addLocalAabb (min x0 x1) (min y0 y1) (max x0 x1) (max y0 y1) pad
+        | Line (p0, p1, _, width) ->
+            let fw = abs (float width)
+            if not (small fw) then false
+            else
+                let x0, y0, x1, y1 = float p0.X, float p0.Y, float p1.X, float p1.Y
+                addLocalAabb (min x0 x1) (min y0 y1) (max x0 x1) (max y0 y1) (fw * 0.5 + 2.0)
+        | StrokeRect (r, _, width) ->
+            let fw = abs (float width)
+            if not (small fw) then false
+            else
+                let x0, y0 = float r.Pos.X, float r.Pos.Y
+                let x1, y1 = x0 + float r.Size.X, y0 + float r.Size.Y
+                addLocalAabb (min x0 x1) (min y0 y1) (max x0 x1) (max y0 y1) (fw * 0.5 + 2.0)
+        | FillCircle (center, radius, _) ->
+            let cr = abs (float radius)
+            let cx, cy = float center.X, float center.Y
+            if not (small cr && small cx && small cy) then false
+            else addLocalAabb (cx - cr) (cy - cr) (cx + cr) (cy + cr) 1.0
+        | BoxShadow (r, offsetX, offsetY, blur, spread, _, inset, _) ->
+            let sf = float spread
+            let rx0, ry0 = float r.Pos.X, float r.Pos.Y
+            let rx1, ry1 = rx0 + float r.Size.X, ry0 + float r.Size.Y
+            if not (smallMatrix () && small rx0 && small ry0 && small rx1 && small ry1 && small offsetX && small offsetY && small sf && small (float blur)) then false
+            elif inset then
+                addLocalAabb (min rx0 rx1) (min ry0 ry1) (max rx0 rx1) (max ry0 ry1) 2.0
+            else
+                let sp = max 0.0 sf
+                let lx0, ly0, lx1, ly1 = min rx0 rx1 - sp, min ry0 ry1 - sp, max rx0 rx1 + sp, max ry0 ry1 + sp
+                let pad = float (max 0 (blur * 3)) + 2.0
+                let x00 = m.M11 * lx0 + m.M21 * ly0 + m.DX + offsetX
+                let y00 = m.M12 * lx0 + m.M22 * ly0 + m.DY + offsetY
+                let x10 = m.M11 * lx1 + m.M21 * ly0 + m.DX + offsetX
+                let y10 = m.M12 * lx1 + m.M22 * ly0 + m.DY + offsetY
+                let x01 = m.M11 * lx0 + m.M21 * ly1 + m.DX + offsetX
+                let y01 = m.M12 * lx0 + m.M22 * ly1 + m.DY + offsetY
+                let x11 = m.M11 * lx1 + m.M21 * ly1 + m.DX + offsetX
+                let y11 = m.M12 * lx1 + m.M22 * ly1 + m.DY + offsetY
+                let minX = min (min x00 x10) (min x01 x11)
+                let maxX = max (max x00 x10) (max x01 x11)
+                let minY = min (min y00 y10) (min y01 y11)
+                let maxY = max (max y00 y10) (max y01 y11)
+                add (minX - pad) (minY - pad) (maxX + pad) (maxY + pad)
+        | Clip (segs, _, cmds) ->
+            if cmds.IsEmpty then true
+            else
+                match trySegsLocalBounds segs with
+                | ValueNone -> cmds |> List.forall (addBounds bounds m)
+                | ValueSome (struct (lx0, ly0, lx1, ly1)) ->
+                    if lx0 > lx1 || ly0 > ly1 then true
+                    else
+                        let cb = [| infinity; infinity; -infinity; -infinity |]
+                        let inline addClip x0 y0 x1 y1 =
+                            cb.[0] <- min cb.[0] (min x0 x1)
+                            cb.[1] <- min cb.[1] (min y0 y1)
+                            cb.[2] <- max cb.[2] (max x0 x1)
+                            cb.[3] <- max cb.[3] (max y0 y1)
+                            small x0 && small y0 && small x1 && small y1
+                        let clipOk =
+                            if not (smallMatrix () && small lx0 && small ly0 && small lx1 && small ly1) then false
+                            elif m.M12 = 0.0 && m.M21 = 0.0 then
+                                let x0 = m.M11 * lx0 + m.DX
+                                let x1 = m.M11 * lx1 + m.DX
+                                let y0 = m.M22 * ly0 + m.DY
+                                let y1 = m.M22 * ly1 + m.DY
+                                addClip (min x0 x1 - 1.0) (min y0 y1 - 1.0) (max x0 x1 + 1.0) (max y0 y1 + 1.0)
+                            else
+                                let x00 = m.M11 * lx0 + m.M21 * ly0 + m.DX
+                                let y00 = m.M12 * lx0 + m.M22 * ly0 + m.DY
+                                let x10 = m.M11 * lx1 + m.M21 * ly0 + m.DX
+                                let y10 = m.M12 * lx1 + m.M22 * ly0 + m.DY
+                                let x01 = m.M11 * lx0 + m.M21 * ly1 + m.DX
+                                let y01 = m.M12 * lx0 + m.M22 * ly1 + m.DY
+                                let x11 = m.M11 * lx1 + m.M21 * ly1 + m.DX
+                                let y11 = m.M12 * lx1 + m.M22 * ly1 + m.DY
+                                addClip (min (min x00 x10) (min x01 x11) - 1.0) (min (min y00 y10) (min y01 y11) - 1.0)
+                                        (max (max x00 x10) (max x01 x11) + 1.0) (max (max y00 y10) (max y01 y11) + 1.0)
+                        if not clipOk then false
+                        else
+                            let db = [| infinity; infinity; -infinity; -infinity |]
+                            if cmds |> List.forall (addBounds db m) then
+                                let ix0 = max cb.[0] db.[0]
+                                let iy0 = max cb.[1] db.[1]
+                                let ix1 = min cb.[2] db.[2]
+                                let iy1 = min cb.[3] db.[3]
+                                if ix0 >= ix1 || iy0 >= iy1 then true
+                                else add ix0 iy0 ix1 iy1
+                            else
+                                add cb.[0] cb.[1] cb.[2] cb.[3]
+        | Blit (src, pos, _) ->
+            // A blit is never scaled.
+            let p = Matrix3x2.transformVec2 m pos
+            add (float p.X) (float p.Y) (float p.X + float src.W) (float p.Y + float src.H)
+        | DrawGlyphs (origin, runs, _) when m.M12 = 0.0 && m.M21 = 0.0 ->
+            let ox, oy = float origin.X, float origin.Y
+            if not (small ox && small oy && small m.M11 && small m.M22 && small m.DX && small m.DY) then false
+            else
+                let mutable ok = true
+                let mutable rList = runs
+                while ok && not rList.IsEmpty do
+                    let run = rList.Head
+                    rList <- rList.Tail
+                    let ppem = int (round run.FontSize)
+                    if ppem < 1 || ppem > 128 then
+                        ok <- false
+                    else
+                        let glyphs = run.Glyphs
+                        if glyphs.Length > 0 then
+                            match Text.tryFontBBoxV run.Font with
+                            | ValueNone -> ok <- false
+                            | ValueSome (struct (fxMin, fyMin, fxMax, fyMax)) ->
+                                let s = run.FontSize / Text.unitsPerEm run.Font
+                                let pad = 4.0
+                                let mutable minGX = glyphs.[0].X
+                                let mutable maxGX = minGX
+                                let mutable minGY = glyphs.[0].Y
+                                let mutable maxGY = minGY
+                                for i = 1 to glyphs.Length - 1 do
+                                    let g = glyphs.[i]
+                                    if g.X < minGX then minGX <- g.X
+                                    if g.X > maxGX then maxGX <- g.X
+                                    if g.Y < minGY then minGY <- g.Y
+                                    if g.Y > maxGY then maxGY <- g.Y
+                                let lx0 = ox + minGX + float fxMin * s
+                                let lx1 = ox + maxGX + float fxMax * s
+                                let ly0 = oy + minGY - float fyMax * s
+                                let ly1 = oy + maxGY - float fyMin * s
+                                let dx0 = m.M11 * lx0 + m.DX
+                                let dx1 = m.M11 * lx1 + m.DX
+                                let dy0 = m.M22 * ly0 + m.DY
+                                let dy1 = m.M22 * ly1 + m.DY
+                                if not (add (min dx0 dx1 - pad) (min dy0 dy1 - pad) (max dx0 dx1 + pad) (max dy0 dy1 + pad)) then
+                                    ok <- false
+                ok
+        | _ -> false
+
+    // The part of a w x h clip layer that must be copied in and out.
+    let private copyBounds (m: Matrix3x2) w h (cmds: Cmd list) =
+        let bounds = [| infinity; infinity; -infinity; -infinity |]
+        if not cmds.IsEmpty && cmds |> List.forall (addBounds bounds m) then
+            let clamp (size: int) (v: float) = int (max 0.0 (min (float size) v))
+            let left, top = clamp w (floor bounds.[0] - 1.0), clamp h (floor bounds.[1] - 1.0)
+            let right, bottom = clamp w (ceil bounds.[2] + 1.0), clamp h (ceil bounds.[3] + 1.0)
+            struct (left, top, right - left, bottom - top)
+        else struct (0, 0, w, h)
+
+    let private copyBlock (src: Framebuffer) sx sy (dst: Framebuffer) dx dy w h =
+        for row = 0 to h - 1 do
+            Framebuffer.blit src ((sy + row) * src.W + sx) dst ((dy + row) * dst.W + dx) w
+#endif
 
 #if !RBT && !FABLE_COMPILER
     [<Struct>]
@@ -5594,7 +6322,59 @@ module Raster =
                         // Full-width rows are contiguous and can be the target themselves.
                         let rows : Framebuffer =
                             if cw' = fb.W then { W = cw'; H = ch'; Px = fb.Px.Slice(cy' * cw', cw' * ch') } else fb
-                        if cw' = fb.W && cmds |> List.forall (drawsInPlace rows) then
+                        let fused =
+                            match cmds with
+                            | [ Clip (innerPath, innerRule, innerCmds) ] ->
+                                let innerSegs' = if isIdentity m' then innerPath else innerPath |> List.map (transformPathSeg m')
+                                match tryRectClip innerSegs', innerCmds with
+                                | None, [ BoxShadow _ ] -> false
+                                | Some (ix, iy, iw, ih), _ ->
+                                    let ix' = max 0 ix
+                                    let iy' = max 0 iy
+                                    let iw' = max 0 (min cw' (ix + iw) - ix')
+                                    let ih' = max 0 (min ch' (iy + ih) - iy')
+                                    if iw' > 0 && ih' > 0 then
+                                        let m'' = { m' with DX = m'.DX - float ix'; DY = m'.DY - float iy' }
+                                        let ox, oy = cx' + ix', cy' + iy'
+                                        if iw' = fb.W && innerCmds |> List.forall (drawsInPlace { W = iw'; H = ih'; Px = fb.Px.Slice(oy * iw', iw' * ih') }) then
+                                            innerCmds |> List.iter (dispatchWithTransformAA { W = iw'; H = ih'; Px = fb.Px.Slice(oy * iw', iw' * ih') } m'' aaSamples)
+                                        else
+                                            let struct (left, top, w, h) = copyBounds m'' iw' ih' innerCmds
+                                            let tmp = rentFb false iw' ih'
+                                            copyBlock fb (ox + left) (oy + top) tmp left top w h
+                                            innerCmds |> List.iter (dispatchWithTransformAA tmp m'' aaSamples)
+                                            copyBlock tmp left top fb (ox + left) (oy + top) w h
+                                            releaseTempFb tmp
+                                    true
+                                | None, _ ->
+                                    let clipTarget = { W = cw'; H = ch'; Px = System.Memory<uint32>.Empty }
+                                    if segsIntersectsViewport clipTarget m' innerPath 1.0 then
+                                        let contours = flattenPath innerSegs'
+                                        let struct (left, top, w, h) = maskBounds clipTarget contours
+                                        if w > 0 && h > 0 then
+                                            let tmp = copyRegion fb (cx' + left) (cy' + top) w h
+                                            let m'' = { m' with DX = m'.DX - float left; DY = m'.DY - float top }
+                                            innerCmds |> List.iter (dispatchWithTransformAA tmp m'' aaSamples)
+                                            let mutable maskRow = maskRowScratch.Value
+                                            if maskRow.Length < w then
+                                                maskRow <- Array.zeroCreate<byte> w
+                                                maskRowScratch.Value <- maskRow
+                                            maskRuns left top w h contours aaSamples innerRule maskRow 0 (fun row nextRow dirtyStart dirtyEnd ->
+                                                if dirtyEnd >= dirtyStart then
+                                                    let tpx = tmp.Pixels
+                                                    let fpx = fb.Pixels
+                                                    let runLen = dirtyEnd - dirtyStart + 1
+                                                    let mSlice = System.ReadOnlySpan<byte>(maskRow, dirtyStart, runLen)
+                                                    for y = row to nextRow - 1 do
+                                                        let fStart = (cy' + y) * fb.W + cx' + left + dirtyStart
+                                                        let tStart = (y - top) * w + dirtyStart
+                                                        coveredBlendRow (tpx.Slice(tStart, runLen)) (fpx.Slice(fStart, runLen)) mSlice
+                                            )
+                                            releaseTempFb tmp
+                                    true
+                            | _ -> false
+                        if fused then ()
+                        elif cw' = fb.W && cmds |> List.forall (drawsInPlace rows) then
                             cmds |> List.iter (dispatchWithTransformAA rows m' aaSamples)
                         else
                             // The layer keeps the clip's size and origin, so coordinates round
@@ -6816,15 +7596,7 @@ module Raster =
                             segs.Add(Text.translatePathSeg gx gy scale seg)
                     dispatchWithTransformAA fb m aaSamples (FillPath (Seq.toList segs, Solid color, NonZero))
                 | _ when count > 0 ->
-                    let snapY = fontSize >= 4.0 && fontSize <= 48.0 && isPureTranslate m
-                    let glyphs = Array.zeroCreate<Text.PositionedGlyph> count
-                    for i = 0 to count - 1 do
-                        let gx = posSpan.[i * 2]
-                        let gy = posSpan.[i * 2 + 1]
-                        let y = if snapY then System.Math.Round(gy + m.DY, System.MidpointRounding.AwayFromZero) - m.DY else gy
-                        glyphs.[i] <- { GlyphId = int idsSpan.[i]; X = gx; Y = y; XAdv = 0.0 }
-                    let run : Text.GlyphRun = { Font = font; FontSize = fontSize; Glyphs = glyphs; Direction = Rbt.Shaper.Shaper.LeftToRight }
-                    drawGlyphs fb m aaSamples (vec2 0.0 0.0) [run] (Solid color)
+                    drawGlyphsSpan fb m aaSamples font fontSize idsSpan posSpan color
                 | _ -> ()
             | 37 -> // SetFont
                 state.FontSize <- cbvF64 bytes pBase

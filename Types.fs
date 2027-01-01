@@ -52,7 +52,9 @@ module Types =
             elif c.A = 0uy then { R = 0uy; G = 0uy; B = 0uy; A = 0uy }
             else
                 let alpha = int c.A
-                let inline channel (value: byte) = byte ((int value * alpha + 127) / 255)
+                let inline channel (value: byte) =
+                    let u = int value * alpha + 128
+                    byte ((u + (u >>> 8)) >>> 8)
                 { R = channel c.R; G = channel c.G; B = channel c.B; A = c.A }
         let fromPremul (c: Color) =
             if c.A = 255uy then c
